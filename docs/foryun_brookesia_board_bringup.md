@@ -101,15 +101,15 @@ examples/service/device/sdkconfig.ci.board.foryun_smartring_plus_1_85
 
 ## 当前测试程序状态
 
-`examples/service/device/main/main.cpp` 已经临时改成显示保持测试：
+`examples/service/device/main/main.cpp` 已经临时改成触摸方向确认测试：
 
-- 跑完 `demo_display_controls()` 后不再继续 audio/storage/power/reset。
 - 强制设置亮度 100。
 - 强制打开背光。
-- 重新刷一遍彩条。
-- 进入无限 sleep，避免 app_main 返回后 HAL deinit，把背光和 LCD 关掉。
+- 绘制固定四象限参考图：左上红、右上绿、左下蓝、右下白，中间黑块。
+- 进入 CST816S 坐标日志循环，串口持续打印触摸点坐标。
+- 不再继续 audio/storage/power/reset，避免 `app_main` 返回后 HAL deinit，把背光和 LCD 关掉。
 
-这是一个 bring-up 临时改动。等屏幕确认点亮后，再恢复或改成更干净的最小验屏示例。
+这是一个 bring-up 临时改动。等触摸方向、镜像、旋转确认后，再恢复或整理成更干净的最小验屏示例。
 
 ## 构建状态
 
@@ -168,7 +168,7 @@ foryun 新板型已经成功烧录到 `COM18`。
 
 ## 最新运行结果
 
-2026-06-17 新板型重新上电后，已抓到完整启动日志。当前结果是：LCD、背光、触摸的第一阶段 bring-up 成功。
+2026-06-17 新板型重新上电后，已抓到完整启动日志。当前结果是：LCD、背光、触摸的第一阶段 bring-up 成功；实物已经看到白/黑/蓝/红/绿变化，说明像素写入链路已经闭环。
 
 关键日志：
 
@@ -179,18 +179,19 @@ CST816S: IC id: 182
 Successfully initialized LCD touch: lcd_touch, addr: 0x2a
 LEDC initialized: speed_mode=0, channel=0, gpio=46, freq=4000Hz
 Board info: { name: foryun_smartring_plus_1_85, chip: esp32s3, ... }
-Filled display panel with 16 pixel-bit row color bars: 360x360
-=== Device Service Display Hold ===
+Touch reference pattern drawn: TL=red, TR=green, BL=blue, BR=white, center=black; size=360x360
+Touch test hints: top-left should be near (0,0), top-right near (359,0), bottom-left near (0,359), bottom-right near (359,359), center near (180,180)
+=== Touch Coordinate Logger ===
 ```
 
 这说明：
 
 - 当前固件确实运行的是 `foryun_smartring_plus_1_85`，不是旧的 `esp_vocat_board_v1_2`。
 - ST77916 QSPI 初始化成功。
-- 彩条已经写入 360 x 360 屏幕。
+- 360 x 360 RGB565 像素写入已被实物画面确认。
 - CST816S 已经在 I2C `0x2a` 应答，之前触摸 NACK 问题已解决。
 - 背光走 GPIO46 LEDC，亮度控制日志正常。
-- 程序已停在 `Display Hold`，不会再跑 reset/deinit 把屏关掉。
+- 程序已停在触摸坐标日志循环，不会再跑 reset/deinit 把屏关掉。
 
 日志里还有一条：
 
@@ -202,12 +203,12 @@ Backlight control GPIO not found, skip
 
 ## 2026-06-17 显示像素继续定位
 
-实物观察没有看到原始“彩条”图案，因此不能只按日志里的 `Filled display panel with color bars` 判定像素显示已经闭环。
+原始“位彩条”图案不够直观，曾经出现日志显示已写屏但实物看不到彩条的情况。后续改成全屏纯色循环后，实物已经看到白、黑、蓝、红、绿变化，因此显示像素链路已确认。
 
-已做两项修改用于继续定位：
+当前需要保留的 LCD 成功点：
 
-1. `setup_device.c` 已从资料包 LVGL BSP 切换到 `USE_OLD_LCD=0` 的 ST77916 新屏初始化表。
-2. `board_devices.yaml` 已补齐 BSP 对应参数：
+1. `setup_device.c` 保留资料包 LVGL BSP 里 `USE_OLD_LCD=0` 的 ST77916 新屏初始化表。
+2. `board_devices.yaml` 保留当前显示参数：
    - `pclk_hz: 40000000`
    - `lcd_param_bits: 8`
    - `trans_queue_depth: 10`
@@ -216,31 +217,44 @@ Backlight control GPIO not found, skip
    - `bits_per_pixel: 16`
    - `need_reset: true`
 
-同时 `main.cpp` 的保持测试已从“位彩条”改成更直观的全屏纯色循环：
+不要回退到旧初始化表，也不要把 `need_reset` 改回 `false`。这两个点和当前显示参数共同组成了已验证的 LCD 基线。
+
+## 2026-06-17 触摸坐标测试
+
+当前 `main.cpp` 已从纯色循环改成正式的触摸坐标日志测试。屏幕参考图如下：
 
 ```text
-white -> black -> red -> green -> blue
+左上 red      右上 green
+左下 blue     右下 white
+中心 black
 ```
 
-每个颜色保持约 2 秒。当前日志已确认循环正在运行：
+触摸时串口会打印：
 
 ```text
-Filled display panel with solid color: red, size=360x360
-Filled display panel with solid color: green, size=360x360
-Filled display panel with solid color: blue, size=360x360
-Filled display panel with solid color: white, size=360x360
-Filled display panel with solid color: black, size=360x360
+Touch sample #N: points=1, x=..., y=..., pressure=...
+Touch released
 ```
 
-如果实物能看到白/黑/红/绿/蓝变化，则像素写入链路已通，原始彩条只是测试图案不够直观。
+期望坐标方向：
 
-如果实物仍然只有背光、没有任何白黑变化，则下一步重点不再是背光和触摸，而是：
+- 左上角接近 `(0,0)`。
+- 右上角接近 `(359,0)`。
+- 左下角接近 `(0,359)`。
+- 右下角接近 `(359,359)`。
+- 中心接近 `(180,180)`。
 
-- QSPI D0-D3 顺序是否和 ESP-IDF SPI bus 配置字段完全对应。
-- `dc_gpio_num` GPIO17 是否确实需要、是否和面板 FPC/原理图一致。
-- ST77916 QSPI panel IO 模式是否需要 `dc_low_on_data` / `dc_low_on_param` 等额外 flag。
-- `data_endian` 是否需要从 `LCD_RGB_DATA_ENDIAN_BIG` 切到 `LCD_RGB_DATA_ENDIAN_LITTLE`。
-- 是否需要先用资料包原始 LVGL 工程在同一硬件上跑一次，对照确认 FPC/屏幕硬件状态。
+实测日志中已经看到一组接近四象限和中心的坐标：
+
+```text
+x=83,  y=89
+x=269, y=98
+x=98,  y=258
+x=267, y=247
+x=183, y=166~170
+```
+
+如果这组点对应的实物点击顺序是左上、右上、左下、右下、中心，则当前触摸方向正确：X 轴从左到右增大，Y 轴从上到下增大，不需要交换 XY，也不需要镜像。若实物点击顺序不同，再根据实际区域和坐标关系调整 CST816S 的 swap/mirror/rotation 配置。
 
 ## 当前剩余问题
 
@@ -284,8 +298,8 @@ joltwallet__littlefs
 
 ## 当前最重要的下一步
 
-当前 LCD 背光、触摸和软件写屏 API 已经通过日志验证。下一步先看实物是否能看到全屏纯色循环：
+当前 LCD、背光、像素写入和 CST816S 初始化已经通过。下一步按这个顺序推进：
 
-1. 如果能看到纯色循环，再加触摸坐标日志，确认 CST816S 坐标方向、镜像、旋转是否正确。
-2. 如果看不到纯色循环，继续查 QSPI 数据线、LCD DC、panel IO flags 和字节序。
-3. 屏幕像素闭环后，再开始补音频 codec 和 SD/TF，不要混在当前 LCD 成功点里一起改。
+1. 用四象限参考图点击左上、右上、左下、右下、中心，确认 CST816S 坐标方向、镜像、旋转。
+2. 触摸方向确认后，把当前 LCD/Touch 基线提交固定。
+3. 再开始补音频 codec 和 SD/TF，不要混在当前 LCD 成功点里一起改。

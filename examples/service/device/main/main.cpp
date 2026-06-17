@@ -9,7 +9,6 @@
 #include <cstring>
 #include <span>
 #include <string>
-#include <tuple>
 #include <vector>
 #include "boost/json.hpp"
 #include "boost/thread.hpp"
@@ -56,7 +55,11 @@ static void log_capability_status(
     const DeviceHelper::Capabilities &capabilities, std::string_view title, std::string_view interface_name
 );
 static bool fill_display_panel_color_bars();
-static bool fill_display_panel_solid_color(uint16_t rgb565, std::string_view name);
+static bool draw_touch_reference_pattern();
+static bool run_touch_coordinate_logger();
+static bool fill_display_panel_rect_solid_color(
+    uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint16_t rgb565, std::string_view name
+);
 static std::span<const uint8_t> get_audio_pcm_payload();
 
 static bool demo_capabilities(DeviceHelper::Capabilities &capabilities);
@@ -95,28 +98,21 @@ extern "C" void app_main(void)
     DeviceHelper::Capabilities capabilities{};
     BROOKESIA_CHECK_FALSE_EXIT(demo_capabilities(capabilities), "Failed to demo capabilities");
     BROOKESIA_CHECK_FALSE_EXIT(demo_board_info(capabilities), "Failed to demo board info");
-    BROOKESIA_CHECK_FALSE_EXIT(demo_display_controls(capabilities), "Failed to demo display controls");
 
     if (has_capability(capabilities, hal::DisplayBacklightIface::NAME)) {
         DeviceHelper::call_function_sync(DeviceHelper::FunctionId::SetDisplayBacklightBrightness, 100.0);
         DeviceHelper::call_function_sync(DeviceHelper::FunctionId::SetDisplayBacklightOnOff, true);
     }
     if (has_capability(capabilities, hal::DisplayPanelIface::NAME)) {
-        fill_display_panel_color_bars();
+        draw_touch_reference_pattern();
     }
 
-    BROOKESIA_LOGI("\n\n=== Device Service Display Hold ===\n");
-    const std::tuple<uint16_t, std::string_view> test_colors[] = {
-        {0xFFFF, "white"},
-        {0x0000, "black"},
-        {0xF800, "red"},
-        {0x07E0, "green"},
-        {0x001F, "blue"},
-    };
-    while (true) {
-        for (const auto &[color, name] : test_colors) {
-            fill_display_panel_solid_color(color, name);
-            boost::this_thread::sleep_for(boost::chrono::seconds(2));
+    if (has_capability(capabilities, hal::DisplayTouchIface::NAME)) {
+        run_touch_coordinate_logger();
+    } else {
+        BROOKESIA_LOGW("Display touch is not available; keep display on for inspection");
+        while (true) {
+            boost::this_thread::sleep_for(boost::chrono::seconds(10));
         }
     }
 }
@@ -288,7 +284,7 @@ static bool fill_display_panel_color_bars()
     return true;
 }
 
-static bool fill_display_panel_solid_color(uint16_t rgb565, std::string_view name)
+static bool draw_touch_reference_pattern()
 {
     auto [panel_name, panel_iface] = hal::get_first_interface<hal::DisplayPanelIface>();
     BROOKESIA_CHECK_FALSE_RETURN(panel_iface != nullptr, false, "Display panel interface is not available");
@@ -296,32 +292,151 @@ static bool fill_display_panel_solid_color(uint16_t rgb565, std::string_view nam
     const auto &info = panel_iface->get_info();
     BROOKESIA_CHECK_FALSE_RETURN(
         info.pixel_format == hal::DisplayPanelIface::PixelFormat::RGB565, false,
-        "Unsupported display pixel format for solid-color test: %1%", BROOKESIA_DESCRIBE_TO_STR(info.pixel_format)
+        "Unsupported display pixel format for touch reference: %1%", BROOKESIA_DESCRIBE_TO_STR(info.pixel_format)
     );
 
-    const auto line_bytes = static_cast<size_t>(info.h_res) * sizeof(uint16_t);
+    const uint32_t mid_x = info.h_res / 2;
+    const uint32_t mid_y = info.v_res / 2;
+    BROOKESIA_CHECK_FALSE_RETURN(
+        fill_display_panel_rect_solid_color(0, 0, mid_x, mid_y, 0xF800, "top-left red"), false,
+        "Failed to draw top-left touch reference"
+    );
+    BROOKESIA_CHECK_FALSE_RETURN(
+        fill_display_panel_rect_solid_color(mid_x, 0, info.h_res, mid_y, 0x07E0, "top-right green"), false,
+        "Failed to draw top-right touch reference"
+    );
+    BROOKESIA_CHECK_FALSE_RETURN(
+        fill_display_panel_rect_solid_color(0, mid_y, mid_x, info.v_res, 0x001F, "bottom-left blue"), false,
+        "Failed to draw bottom-left touch reference"
+    );
+    BROOKESIA_CHECK_FALSE_RETURN(
+        fill_display_panel_rect_solid_color(mid_x, mid_y, info.h_res, info.v_res, 0xFFFF, "bottom-right white"), false,
+        "Failed to draw bottom-right touch reference"
+    );
+
+    const uint32_t center_half = std::max<uint32_t>(12, std::min(info.h_res, info.v_res) / 16);
+    BROOKESIA_CHECK_FALSE_RETURN(
+        fill_display_panel_rect_solid_color(
+            mid_x - center_half, mid_y - center_half, mid_x + center_half, mid_y + center_half, 0x0000,
+            "center black"
+        ),
+        false, "Failed to draw center touch reference"
+    );
+
+    BROOKESIA_LOGI(
+        "Touch reference pattern drawn: TL=red, TR=green, BL=blue, BR=white, center=black; size=%1%x%2%",
+        info.h_res, info.v_res
+    );
+    BROOKESIA_LOGI(
+        "Touch test hints: top-left should be near (0,0), top-right near (%1%,0), bottom-left near (0,%2%), "
+        "bottom-right near (%1%,%2%), center near (%3%,%4%)",
+        info.h_res - 1, info.v_res - 1, mid_x, mid_y
+    );
+    return true;
+}
+
+static bool run_touch_coordinate_logger()
+{
+    auto [touch_name, touch_iface] = hal::get_first_interface<hal::DisplayTouchIface>();
+    BROOKESIA_CHECK_FALSE_RETURN(touch_iface != nullptr, false, "Display touch interface is not available");
+
+    const auto &info = touch_iface->get_info();
+    BROOKESIA_LOGI(
+        "\n\n=== Touch Coordinate Logger ===\nTouch interface=%1%, range=%2%x%3%, mode=%4%\n",
+        touch_name, info.x_max, info.y_max, BROOKESIA_DESCRIBE_TO_STR(info.operation_mode)
+    );
+
+    bool was_pressed = false;
+    int16_t last_x = -1;
+    int16_t last_y = -1;
+    uint32_t sample_index = 0;
+
+    auto moved_enough = [](int16_t x, int16_t y, int16_t prev_x, int16_t prev_y) {
+        if ((prev_x < 0) || (prev_y < 0)) {
+            return true;
+        }
+        const int dx = (x > prev_x) ? (x - prev_x) : (prev_x - x);
+        const int dy = (y > prev_y) ? (y - prev_y) : (prev_y - y);
+        return (dx >= 3) || (dy >= 3);
+    };
+
+    while (true) {
+        std::vector<hal::DisplayTouchIface::Point> points;
+        if (!touch_iface->read_points(points)) {
+            BROOKESIA_LOGW("Failed to read touch points");
+            boost::this_thread::sleep_for(boost::chrono::milliseconds(200));
+            continue;
+        }
+
+        if (points.empty()) {
+            if (was_pressed) {
+                BROOKESIA_LOGI("Touch released");
+                was_pressed = false;
+                last_x = -1;
+                last_y = -1;
+            }
+            boost::this_thread::sleep_for(boost::chrono::milliseconds(50));
+            continue;
+        }
+
+        const auto &point = points.front();
+        if (!was_pressed || moved_enough(point.x, point.y, last_x, last_y) || ((sample_index % 10) == 0)) {
+            BROOKESIA_LOGI(
+                "Touch sample #%1%: points=%2%, x=%3%, y=%4%, pressure=%5%",
+                sample_index, points.size(), point.x, point.y, point.pressure
+            );
+        }
+
+        was_pressed = true;
+        last_x = point.x;
+        last_y = point.y;
+        ++sample_index;
+        boost::this_thread::sleep_for(boost::chrono::milliseconds(50));
+    }
+}
+
+static bool fill_display_panel_rect_solid_color(
+    uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint16_t rgb565, std::string_view name
+)
+{
+    auto [panel_name, panel_iface] = hal::get_first_interface<hal::DisplayPanelIface>();
+    BROOKESIA_CHECK_FALSE_RETURN(panel_iface != nullptr, false, "Display panel interface is not available");
+
+    const auto &info = panel_iface->get_info();
+    BROOKESIA_CHECK_FALSE_RETURN(
+        info.pixel_format == hal::DisplayPanelIface::PixelFormat::RGB565, false,
+        "Unsupported display pixel format for solid-color rect: %1%", BROOKESIA_DESCRIBE_TO_STR(info.pixel_format)
+    );
+    BROOKESIA_CHECK_FALSE_RETURN(
+        (x1 < x2) && (y1 < y2) && (x2 <= info.h_res) && (y2 <= info.v_res), false,
+        "Invalid solid-color rect: (%1%,%2%)-(%3%,%4%), panel=%5%x%6%",
+        x1, y1, x2, y2, info.h_res, info.v_res
+    );
+
+    const auto rect_width = x2 - x1;
+    const auto line_bytes = static_cast<size_t>(rect_width) * sizeof(uint16_t);
     std::vector<uint8_t> line(line_bytes, 0);
-    for (uint32_t x = 0; x < info.h_res; ++x) {
+    for (uint32_t x = 0; x < rect_width; ++x) {
         line[static_cast<size_t>(x) * 2] = static_cast<uint8_t>(rgb565 & 0xFF);
         line[static_cast<size_t>(x) * 2 + 1] = static_cast<uint8_t>((rgb565 >> 8) & 0xFF);
     }
 
     std::vector<uint8_t> block(line_bytes * DISPLAY_COLOR_BAR_REFRESH_LINES, 0);
-    for (uint32_t y = 0; y < info.v_res; y += DISPLAY_COLOR_BAR_REFRESH_LINES) {
-        const auto refresh_lines = std::min(DISPLAY_COLOR_BAR_REFRESH_LINES, info.v_res - y);
+    for (uint32_t y = y1; y < y2; y += DISPLAY_COLOR_BAR_REFRESH_LINES) {
+        const auto refresh_lines = std::min(DISPLAY_COLOR_BAR_REFRESH_LINES, y2 - y);
         for (uint32_t line_index = 0; line_index < refresh_lines; ++line_index) {
             std::memcpy(&block[static_cast<size_t>(line_index) * line_bytes], line.data(), line_bytes);
         }
 
         BROOKESIA_CHECK_FALSE_RETURN(
-            panel_iface->draw_bitmap(0, y, info.h_res, y + refresh_lines, block.data()), false,
-            "Failed to draw solid-color block: color=%1%, y=%2%, lines=%3%", name, y, refresh_lines
+            panel_iface->draw_bitmap(x1, y, x2, y + refresh_lines, block.data()), false,
+            "Failed to draw solid-color rect: color=%1%, y=%2%, lines=%3%", name, y, refresh_lines
         );
     }
 
     BROOKESIA_LOGI(
-        "Filled display panel with solid color: %1% (rgb565=%2%), size=%3%x%4%",
-        name, rgb565, info.h_res, info.v_res
+        "Filled display panel rect with solid color: %1% (rgb565=%2%), rect=(%3%,%4%)-(%5%,%6%)",
+        name, rgb565, x1, y1, x2, y2
     );
     return true;
 }
