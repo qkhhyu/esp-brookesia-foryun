@@ -1,0 +1,57 @@
+# Devices Configuration for Foryun SmartRing-Plus 1.85
+devices:
+  - name: lcd_brightness
+    type: ledc_ctrl
+    version: default
+    config:
+      default_percent: 0
+    peripherals:
+      - name: ledc_backlight
+
+  - name: display_lcd
+    chip: st77916
+    type: display_lcd
+    sub_type: spi
+    version: default
+    dependencies:
+      espressif/esp_lcd_st77916: "*"
+    config:
+      x_max: 360
+      y_max: 360
+      need_reset: true
+      rgb_ele_order: LCD_RGB_ELEMENT_ORDER_RGB
+      data_endian: LCD_RGB_DATA_ENDIAN_BIG
+      bits_per_pixel: 16
+      io_spi_config:
+        cs_gpio_num: 11                  # LCD_QSPI_CS
+        dc_gpio_num: 17                  # BSP keeps DC on GPIO17
+        pclk_hz: 40000000
+        spi_mode: 0
+        lcd_cmd_bits: 32
+        lcd_param_bits: 8
+        trans_queue_depth: 10
+        flags:
+          quad_mode: true
+      lcd_panel_config:
+        reset_gpio_num: 39               # LCD_RST, active-low
+        vendor_config: NULL
+    peripherals:
+      - name: spi_display
+
+  - name: lcd_touch
+    chip: cst816s
+    type: lcd_touch
+    sub_type: i2c
+    version: default
+    dependencies:
+      espressif/esp_lcd_touch_cst816s: "*"
+    config:
+      io_i2c_config:
+      touch_config:
+        x_max: 360
+        y_max: 360
+        rst_gpio_num: 40                 # TP_RST
+        int_gpio_num: 41                 # TP_INT
+    peripherals:
+      - name: i2c_master
+        i2c_addr: [0x2a]

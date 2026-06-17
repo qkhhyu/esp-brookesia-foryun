@@ -1,0 +1,43 @@
+# Peripherals Configuration for Foryun SmartRing-Plus 1.85
+peripherals:
+  # Shared touch/audio I2C bus from SmartRing-Plus schematic.
+  - name: i2c_master
+    type: i2c
+    role: master
+    config:
+      port: 0
+      pins:
+        sda: 8
+        scl: 9
+
+  # LCD SPI Configuration for ST77916 QSPI.
+  - name: spi_display
+    type: spi
+    role: master
+    config:
+      spi_bus_config:
+        spi_port: SPI2_HOST
+        mosi_io_num: 12                  # LCD_QSPI_D0
+        miso_io_num: 13                  # LCD_QSPI_D1
+        quadwp_io_num: 15                # LCD_QSPI_D2
+        quadhd_io_num: 14                # LCD_QSPI_D3
+        sclk_io_num: 10                  # LCD_QSPI_SCL
+        max_transfer_sz: 7200
+
+  - name: ledc_backlight
+    type: ledc
+    role: none
+    config:
+      gpio_num: 46                       # LCD_BLK
+      freq_hz: 4000
+      duty: 0
+      duty_resolution: LEDC_TIMER_10_BIT
+
+  # Enables GPIO peripheral support for HAL adaptor code paths. It is not
+  # referenced by any device, so board manager will not initialize this pin.
+  - name: gpio_support_marker
+    type: gpio
+    config:
+      pin: 0
+      mode: GPIO_MODE_INPUT
+      default_level: 0

@@ -56,6 +56,7 @@ static void log_capability_status(
     const DeviceHelper::Capabilities &capabilities, std::string_view title, std::string_view interface_name
 );
 static bool fill_display_panel_color_bars();
+static bool fill_display_panel_solid_color(uint16_t rgb565, std::string_view name);
 static std::span<const uint8_t> get_audio_pcm_payload();
 
 static bool demo_capabilities(DeviceHelper::Capabilities &capabilities);
@@ -95,12 +96,29 @@ extern "C" void app_main(void)
     BROOKESIA_CHECK_FALSE_EXIT(demo_capabilities(capabilities), "Failed to demo capabilities");
     BROOKESIA_CHECK_FALSE_EXIT(demo_board_info(capabilities), "Failed to demo board info");
     BROOKESIA_CHECK_FALSE_EXIT(demo_display_controls(capabilities), "Failed to demo display controls");
-    BROOKESIA_CHECK_FALSE_EXIT(demo_audio_controls(capabilities), "Failed to demo audio controls");
-    BROOKESIA_CHECK_FALSE_EXIT(demo_storage_query(capabilities), "Failed to demo storage query");
-    BROOKESIA_CHECK_FALSE_EXIT(demo_power_battery(capabilities), "Failed to demo power battery");
-    BROOKESIA_CHECK_FALSE_EXIT(demo_reset_data(capabilities), "Failed to demo reset data");
 
-    BROOKESIA_LOGI("\n\n=== Device Service Example Completed ===\n");
+    if (has_capability(capabilities, hal::DisplayBacklightIface::NAME)) {
+        DeviceHelper::call_function_sync(DeviceHelper::FunctionId::SetDisplayBacklightBrightness, 100.0);
+        DeviceHelper::call_function_sync(DeviceHelper::FunctionId::SetDisplayBacklightOnOff, true);
+    }
+    if (has_capability(capabilities, hal::DisplayPanelIface::NAME)) {
+        fill_display_panel_color_bars();
+    }
+
+    BROOKESIA_LOGI("\n\n=== Device Service Display Hold ===\n");
+    const std::tuple<uint16_t, std::string_view> test_colors[] = {
+        {0xFFFF, "white"},
+        {0x0000, "black"},
+        {0xF800, "red"},
+        {0x07E0, "green"},
+        {0x001F, "blue"},
+    };
+    while (true) {
+        for (const auto &[color, name] : test_colors) {
+            fill_display_panel_solid_color(color, name);
+            boost::this_thread::sleep_for(boost::chrono::seconds(2));
+        }
+    }
 }
 
 static bool get_capabilities(DeviceHelper::Capabilities &capabilities)
@@ -267,6 +285,44 @@ static bool fill_display_panel_color_bars()
         color_bar_count, color_bar_lines, DISPLAY_COLOR_BAR_REFRESH_LINES
     );
 
+    return true;
+}
+
+static bool fill_display_panel_solid_color(uint16_t rgb565, std::string_view name)
+{
+    auto [panel_name, panel_iface] = hal::get_first_interface<hal::DisplayPanelIface>();
+    BROOKESIA_CHECK_FALSE_RETURN(panel_iface != nullptr, false, "Display panel interface is not available");
+
+    const auto &info = panel_iface->get_info();
+    BROOKESIA_CHECK_FALSE_RETURN(
+        info.pixel_format == hal::DisplayPanelIface::PixelFormat::RGB565, false,
+        "Unsupported display pixel format for solid-color test: %1%", BROOKESIA_DESCRIBE_TO_STR(info.pixel_format)
+    );
+
+    const auto line_bytes = static_cast<size_t>(info.h_res) * sizeof(uint16_t);
+    std::vector<uint8_t> line(line_bytes, 0);
+    for (uint32_t x = 0; x < info.h_res; ++x) {
+        line[static_cast<size_t>(x) * 2] = static_cast<uint8_t>(rgb565 & 0xFF);
+        line[static_cast<size_t>(x) * 2 + 1] = static_cast<uint8_t>((rgb565 >> 8) & 0xFF);
+    }
+
+    std::vector<uint8_t> block(line_bytes * DISPLAY_COLOR_BAR_REFRESH_LINES, 0);
+    for (uint32_t y = 0; y < info.v_res; y += DISPLAY_COLOR_BAR_REFRESH_LINES) {
+        const auto refresh_lines = std::min(DISPLAY_COLOR_BAR_REFRESH_LINES, info.v_res - y);
+        for (uint32_t line_index = 0; line_index < refresh_lines; ++line_index) {
+            std::memcpy(&block[static_cast<size_t>(line_index) * line_bytes], line.data(), line_bytes);
+        }
+
+        BROOKESIA_CHECK_FALSE_RETURN(
+            panel_iface->draw_bitmap(0, y, info.h_res, y + refresh_lines, block.data()), false,
+            "Failed to draw solid-color block: color=%1%, y=%2%, lines=%3%", name, y, refresh_lines
+        );
+    }
+
+    BROOKESIA_LOGI(
+        "Filled display panel with solid color: %1% (rgb565=%2%), size=%3%x%4%",
+        name, rgb565, info.h_res, info.v_res
+    );
     return true;
 }
 

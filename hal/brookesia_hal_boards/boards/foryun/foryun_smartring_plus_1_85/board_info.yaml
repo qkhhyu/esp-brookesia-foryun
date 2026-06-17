@@ -1,0 +1,5 @@
+board: foryun_smartring_plus_1_85
+chip: esp32s3
+version: 1.0.0
+description: "Foryun SmartRing-Plus 1.85-inch round LCD board"
+manufacturer: "FORYUN"
