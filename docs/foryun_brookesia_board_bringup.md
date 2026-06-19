@@ -8,7 +8,7 @@
 
 1. LCD QSPI 显示和背光。
 2. CST816S 触摸。
-3. LittleFS / 后续 SD。
+3. LittleFS / SD。
 4. 音频 codec。
 5. QMI8658A IMU。
 
@@ -16,7 +16,7 @@
 
 ## 资料来源
 
-本阶段参考了以下本地资料：
+本阶段参考了以下本地资料。新电脑上的资料包路径为 `/home/zyu/source/1.85小智资料包`，下面保留旧电脑 Windows 路径用于追溯原始记录：
 
 - 主工程：`E:\source\ESP32\demo\esp-brookesia`
 - 原理图：`E:\source\ESP32\1.85小智资料包\1.85小智资料包\原理图\SCH_SmartRing-Plus_2025-11-18.pdf`
@@ -64,9 +64,22 @@
 | `TP_RST` | GPIO40 |
 | `TP_INT` | GPIO41 |
 
+### SD / TF 卡
+
+2026-06-19 从 `SCH_SmartRing-Plus_2025-11-18.pdf` 的同坐标网名确认，SDMMC 引脚如下。当前先启用 1-bit 模式，只使用 `CLK/CMD/D0`，减少变量。
+
+| 信号 | GPIO | 当前用途 |
+| --- | --- | --- |
+| `SDMMC_D0` | GPIO3 | 已启用 |
+| `SDMMC_SCK` | GPIO4 | 已启用 |
+| `SDMMC_CMD` | GPIO5 | 已启用 |
+| `SDMMC_D1` | GPIO2 | 暂未启用 |
+| `SDMMC_D2` | GPIO7 | 暂未启用 |
+| `SDMMC_D3` | GPIO6 | 暂未启用 |
+
 ### 目前暂缓的外设
 
-音频和 SD 还没有放进第一版 foryun 板型。原因是当前最小目标是先点亮屏幕；外部 BSP 里的音频引脚存在和 LCD 复位等信号共享/冲突的可疑点，需要在显示闭环后单独核对。
+音频还没有放进第一版 foryun 板型。原因是当前最小目标是先点亮屏幕；外部 BSP 里的音频引脚存在和 LCD 复位等信号共享/冲突的可疑点，需要在显示闭环后单独核对。
 
 QMI8658A IMU 后续再补，优先确认 I2C 地址、`IMU_INT1/IMU_INT2`、供电域和中断触发方式。
 
@@ -90,11 +103,11 @@ examples/service/device/sdkconfig.ci.board.foryun_smartring_plus_1_85
 - `lcd_brightness`：LEDC 背光，GPIO46。
 - `lcd_touch`：CST816S，I2C GPIO8/GPIO9。
 - `LittleFS`：用于保留 device 示例的存储查询能力。
+- `fs_sdcard`：SDMMC 1-bit，GPIO4/GPIO5/GPIO3。
 
-第一版刻意禁用了：
+当前刻意禁用了：
 
 - audio device
-- SD card
 - power battery
 
 这样做是为了减少变量，先验证 LCD/背光/触摸。
@@ -107,7 +120,8 @@ examples/service/device/sdkconfig.ci.board.foryun_smartring_plus_1_85
 - 强制打开背光。
 - 绘制固定四象限参考图：左上红、右上绿、左下蓝、右下白，中间黑块。
 - 进入 CST816S 坐标日志循环，串口持续打印触摸点坐标。
-- 不再继续 audio/storage/power/reset，避免 `app_main` 返回后 HAL deinit，把背光和 LCD 关掉。
+- 在绘图前查询 Storage 文件系统，确认 LittleFS 和 SD 卡挂载状态。
+- 不再继续 audio/power/reset，避免 `app_main` 返回后 HAL deinit，把背光和 LCD 关掉。
 
 这是一个 bring-up 临时改动。等触摸方向、镜像、旋转确认后，再恢复或整理成更干净的最小验屏示例。
 
@@ -221,7 +235,7 @@ Backlight control GPIO not found, skip
 
 ## 2026-06-17 触摸坐标测试
 
-当前 `main.cpp` 已从纯色循环改成正式的触摸坐标日志测试。屏幕参考图如下：
+当前 `main.cpp` 已从纯色循环改成正式的触摸坐标日志测试。原计划屏幕参考图如下：
 
 ```text
 左上 red      右上 green
@@ -254,17 +268,47 @@ x=267, y=247
 x=183, y=166~170
 ```
 
-如果这组点对应的实物点击顺序是左上、右上、左下、右下、中心，则当前触摸方向正确：X 轴从左到右增大，Y 轴从上到下增大，不需要交换 XY，也不需要镜像。若实物点击顺序不同，再根据实际区域和坐标关系调整 CST816S 的 swap/mirror/rotation 配置。
+2026-06-19 在新电脑环境重新烧录后，曾实物确认：
+
+- 实际显示为左上蓝色、右上红色、左下绿色、右下白色，中间黑色正方形。
+- X 坐标从左到右增大。
+- Y 坐标从上到下增大。
+
+因此当前触摸方向正确，不需要交换 XY，也不需要镜像。
+
+同日随后确认颜色偏差来自参考图绘制代码的 RGB565 字节序：`board_devices.yaml` 里 `data_endian` 为 `LCD_RGB_DATA_ENDIAN_BIG`，但 `main.cpp` 曾按低字节在前写入像素，导致红/绿/蓝被屏幕解释成蓝/红/绿。现已把 `fill_display_panel_rect_solid_color()` 改为高字节在前写入，重新构建并烧录通过。实物已确认显示回到代码语义：左上红色、右上绿色、左下蓝色、右下白色，中间黑色正方形。
+
+## 2026-06-19 SD / TF 卡验证
+
+新电脑环境下，重新生成 board-manager 代码、构建并通过 `/dev/ttyACM0` 烧录后，SDMMC 1-bit 已验证通过。
+
+关键日志：
+
+```text
+DEV_FS_FAT_SUB_SDMMC: slot_config: cd=-1, wp=-1, clk=4, cmd=5, d0=3, d1=-1, d2=-1, d3=-1, width=1, flags=0x1
+Name: APPSD
+Speed: 40.00 MHz
+Size: 481MB
+Filesystem mounted, base path: /sdcard
+BOARD_MANAGER: Device fs_sdcard initialized
+Capability: StorageFs -> [Storage:GenralFS]
+Storage capacity for /littlefs: { total_bytes: 10485760, used_bytes: 77824, free_bytes: 10407936 }
+Storage capacity for /sdcard: { total_bytes: 503054336, used_bytes: 313081856, free_bytes: 189972480 }
+```
+
+这说明：
+
+1. `fs_sdcard` 已经不再是 board-manager 设备找不到的问题。
+2. SDMMC 使用 GPIO4/GPIO5/GPIO3 的 1-bit 模式可以初始化并挂载 FATFS。
+3. 当前 Storage 能同时查询 `/littlefs` 和 `/sdcard` 容量。
 
 ## 当前剩余问题
 
-设备仍然有一个操作习惯需要注意：烧录或 hard reset 后，板子可能会掉电或 `COM18` 短暂消失，需要手动重新上电。重新上电后可以继续用 monitor 看日志：
+设备仍然有一个操作习惯需要注意：烧录或 hard reset 后，板子可能会掉电或串口短暂消失，需要手动重新上电。新电脑当前串口是 `/dev/ttyACM0`，重新上电后可以继续用 monitor 看日志：
 
-```powershell
-& 'D:\Espressif\python_env\idf5.5_py3.11_env\Scripts\python.exe' `
-  'D:\Espressif\frameworks\esp-idf-v5.5.1\tools\idf.py' `
-  -B '5.5\build_esp32s3_foryun_smartring_plus_1_85' `
-  -p COM18 monitor
+```bash
+source /home/zyu/esp/esp-idf/export.sh
+idf.py -B ../../5.5/build_esp32s3_foryun_smartring_plus_1_85 -p /dev/ttyACM0 monitor
 ```
 
 ## 本地构建注意事项
@@ -298,8 +342,8 @@ joltwallet__littlefs
 
 ## 当前最重要的下一步
 
-当前 LCD、背光、像素写入和 CST816S 初始化已经通过。下一步按这个顺序推进：
+当前 LCD、背光、像素写入、CST816S 初始化、触摸坐标方向和 SDMMC 1-bit 都已经通过。下一步按这个顺序推进：
 
-1. 用四象限参考图点击左上、右上、左下、右下、中心，确认 CST816S 坐标方向、镜像、旋转。
-2. 触摸方向确认后，把当前 LCD/Touch 基线提交固定。
-3. 再开始补音频 codec 和 SD/TF，不要混在当前 LCD 成功点里一起改。
+1. 把当前 LCD/Touch 基线提交固定。
+2. QMI8658A IMU 后续单独验证 I2C 地址、中断脚和初始化流程。
+3. 音频 codec 最后推进，先不要套用外部 BSP 的 GPIO39/40/41 音频引脚；那组会和当前 LCD/Touch 已验证引脚冲突。

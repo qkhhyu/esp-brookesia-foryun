@@ -98,6 +98,7 @@ extern "C" void app_main(void)
     DeviceHelper::Capabilities capabilities{};
     BROOKESIA_CHECK_FALSE_EXIT(demo_capabilities(capabilities), "Failed to demo capabilities");
     BROOKESIA_CHECK_FALSE_EXIT(demo_board_info(capabilities), "Failed to demo board info");
+    BROOKESIA_CHECK_FALSE_EXIT(demo_storage_query(capabilities), "Failed to demo storage query");
 
     if (has_capability(capabilities, hal::DisplayBacklightIface::NAME)) {
         DeviceHelper::call_function_sync(DeviceHelper::FunctionId::SetDisplayBacklightBrightness, 100.0);
@@ -417,8 +418,8 @@ static bool fill_display_panel_rect_solid_color(
     const auto line_bytes = static_cast<size_t>(rect_width) * sizeof(uint16_t);
     std::vector<uint8_t> line(line_bytes, 0);
     for (uint32_t x = 0; x < rect_width; ++x) {
-        line[static_cast<size_t>(x) * 2] = static_cast<uint8_t>(rgb565 & 0xFF);
-        line[static_cast<size_t>(x) * 2 + 1] = static_cast<uint8_t>((rgb565 >> 8) & 0xFF);
+        line[static_cast<size_t>(x) * 2] = static_cast<uint8_t>((rgb565 >> 8) & 0xFF);
+        line[static_cast<size_t>(x) * 2 + 1] = static_cast<uint8_t>(rgb565 & 0xFF);
     }
 
     std::vector<uint8_t> block(line_bytes * DISPLAY_COLOR_BAR_REFRESH_LINES, 0);

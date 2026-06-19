@@ -55,3 +55,18 @@ devices:
     peripherals:
       - name: i2c_master
         i2c_addr: [0x2a]
+
+  - name: fs_sdcard
+    type: fs_fat
+    sub_type: sdmmc
+    version: default
+    config:
+      vfs_config:
+        format_if_mount_failed: false
+      sub_config:
+        bus_width: 1
+        slot_flags: "SDMMC_SLOT_FLAG_INTERNAL_PULLUP"
+        pins:
+          clk: 4                         # SDMMC_SCK
+          cmd: 5                         # SDMMC_CMD
+          d0: 3                          # SDMMC_D0
