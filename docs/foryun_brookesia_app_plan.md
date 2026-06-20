@@ -32,7 +32,7 @@
 | 阶段 | 状态 | 当前结论 |
 | --- | --- | --- |
 | 硬件 bring-up | 已完成 | 板级代码基线为 `f5fc6a6`，详见 bring-up 文档 |
-| P0 正式应用基线 | 审核通过，待提交 | 见本文“P0 最终审核结论”；基线提交由方案与审核者（Codex）负责 |
+| P0 正式应用基线 | 已完成 | 基线提交 `2b17084`，见本文“P0 最终审核结论” |
 | P1 联网与对话 | 未开始 | 必须在 P0 审核通过后开始 |
 | P2 圆屏 UI | 未开始 | 必须先获得 P1 稳定主链路 |
 | P3 产品行为 | 未开始 | 产品决策待确认 |
@@ -285,7 +285,7 @@ P0 日志判定边界：
 - 阶段:P0
 - 目标:让 `examples/agent/chatbot` 在 foryun 板型上完成编译、烧录和稳定启动。
 - 工作分支:`feat/foryun-chatbot-p0`,基于 `b619ca0`。
-- 提交:实现阶段不提交;审核通过后由方案与审核者（Codex）创建并回填基线提交。
+- 提交:实现阶段未提交;审核通过后由方案与审核者（Codex）创建基线提交 `2b17084`。
 
 ### 修改文件
 
@@ -415,10 +415,10 @@ idf.py -B ../../5.5/build_esp32s3_foryun_chatbot -p /dev/ttyACM0 flash
    - 背光:`Set brightness: 100` → `Set brightness: 68`(原始日志 `/tmp/foryun_chatbot_30min.log` 中 `I (4133) HalAdpt: ... Set brightness: 68`)。
    - 音量:`Set volume: 60` → `Set volume: 71`(同日志 `I (2439) HalAdpt: ... Set volume: 71`)。
    - 二进制:5,935,504 → **5,939,728 (0x5aa210)**,分区剩余 **1,403,504 (0x155df0,19%)**。
-   - warning:从"全部 0"改为列出 2 个预存在 warning(Kconfig `EXAMPLE_EXPRESSIONS_ENABLE_EMOTE` + managed component `overlay_dst_cache_pixel_bytes` 未使用函数),并明确本轮未引入新 warning。
+   - warning:从"全部 0"改为列出两类预存 warning(Kconfig `EXAMPLE_EXPRESSIONS_ENABLE_EMOTE` + managed component `overlay_dst_cache_pixel_bytes` 未使用函数),并明确本轮未引入新 warning。
 3. **背光结论统一**:在三个相关位置(P0 工作项、已知技术风险、P0 执行结果)统一表述为"Device service 命中'无独立背光 GPIO'回退分支,落到 LedcBacklight 实现并设非零亮度"。删除"HAL 把命令固定翻译为某数值"的错误描述,以及 P0 工作项与风险说明之间的矛盾。
 4. **CI 等价构建**:已安装 `idf_build_apps==3.0.2` 并执行 `python .gitlab/tools/build_apps.py examples/agent/chatbot -t esp32s3 --config "sdkconfig.ci.board.foryun_smartring_plus_1_85=foryun_smartring_plus_1_85"`。命令完整跑完 2666/2666 步,exit 0,产物大小与本地一致。"未覆盖测试"段已相应更新。
-5. **基线提交**:流程已调整为审核通过后由方案与审核者（Codex）提交。提交应纳入 3 个文件(新增 ci.board、改 board sdkconfig.defaults、改本文档),不提交任何生成物;哈希由审核者回填。
+5. **基线提交**:流程已调整为审核通过后由方案与审核者（Codex）提交。P0 的 3 个预期文件(新增 ci.board、改 board sdkconfig.defaults、改本文档)已由审核者提交为 `2b17084`,未包含生成物。
 
 ## P0 二轮审核结论
 
@@ -449,7 +449,7 @@ idf.py -B ../../5.5/build_esp32s3_foryun_chatbot -p /dev/ttyACM0 flash
 - warning 说明已区分本地与 CI 来源，不再把同一 unknown symbol 的出现行数固定写成 2。
 - 默认 profiler 全量日志保持关闭，正式基线不包含验收期间的临时诊断改动。
 - `Dummy draw not enabled` race 和无效充电控制 MCP 工具继续分别由 P2、P3 跟踪，不阻塞 P0。
-- P0 基线提交由方案与审核者（Codex）创建；提交完成并确认工作区干净后允许进入 P1。
+- P0 基线已由方案与审核者（Codex）提交为 `2b17084`；完成本次哈希回填并确认工作区干净后允许进入 P1。
 
 ## 协作与审核流程
 
