@@ -541,18 +541,13 @@ Battery state: { ..., voltage_mv: 4376, percentage: 100, ... }
 
 下一步应将屏幕/串口读数与电池端万用表读数比较。若固定存在明显偏差，优先校准 `VOLTAGE_SCALE_MUL/DIV`，不要靠修改百分比上下限掩盖电压误差。
 
-## 当前最重要的下一步
+## Bring-up 阶段结论
 
-LCD（含动态刷新）、背光、CST816S 触摸、SDMMC 1-bit、QMI8658A 轮询采样、ES8311 放音 + 录音均已通过。剩余项目按优先级如下：
+截至 2026-06-20，LCD（含动态刷新）、背光、CST816S 触摸、SDMMC 1-bit、QMI8658A 轮询采样、ES8311 放音 + 录音、外部 Flash、PSRAM 和 BAT_ADC 读取链路均已通过，硬件 bring-up 阶段结束，当前提交可作为正式应用开发的板级基线。
 
-1. **必须完成：BAT_ADC 标定**。GPIO1 ADC 链路已读通；用万用表对比当前约 4.37V 的换算值，分别观察插 USB 和拔 USB 时的读数。
-2. **必须确认：电源路径**。观察 ETA6002 LED1、USB 供电与电池供电切换。`STAT` 未接 MCU，软件充电状态保持 Unknown 是硬件能力边界，不再把“软件检测充电”列为待办。
-3. **建议验证：软件关机**。物理按键长按约 3 秒开/关机已通过；后续在正式产品关机流程中调用 `gpio_power_off`，GPIO47 拉高约 3 秒，验证 U4 KEY 软件模拟。bring-up dashboard 不提供易误触的关机入口。
-4. **按需启用：IMU 中断**。QMI8658A `IMU_INT1` GPIO42 只在运动唤醒、手势或低功耗事件驱动采样时需要；当前轮询采样完整可用，不阻塞 bring-up。
-5. **按需启用：LCD TE**。GPIO38 的 `LCD_TE` 只在高帧率刷新需要严格防撕裂时有价值；当前动态局部刷新稳定，ST77916 board-manager 路径也没有现成 TE 接入，暂不启用。
-6. **保持 SDMMC 1-bit**。当前 40MHz 1-bit 已挂载并满足音频/资源文件吞吐，GPIO2/6/7 的 4-bit 模式只在明确需要更高 SD 吞吐时再测试。
-7. **可选验证：存储与稳定性**。W25Q128 兼容 flash 的 16MB/QIO/大分区写入与 SHA 校验、8MB PSRAM 内存测试均已通过；若面向量产，再做 flash/SD 反复写入、掉电恢复，以及显示刷新、录放音、Wi-Fi 和电池采样并行的长时间温升测试。
-8. **后续整理**。把临时 dashboard、QMI8658 轮询和绘字 helper 拆成正式示例或 board/service 层实现。
+以下项目暂缓，不阻塞应用开发：BAT_ADC 绝对值标定、电源路径专项测试、GPIO47 软件关机、IMU 中断、LCD TE、SDMMC 4-bit，以及存储和整机长时间压力测试。充电芯片 `STAT` 未接 MCU，软件无法可靠报告充电状态，这是当前硬件能力边界。
+
+正式应用的目标、架构、阶段和验收标准见 [foryun_brookesia_app_plan.md](./foryun_brookesia_app_plan.md)。bring-up dashboard 保留为硬件回归程序，后续产品功能不继续堆叠在该临时界面中。
 
 ES7210 在此版板上未贴片，不属于待验证功能。
 
