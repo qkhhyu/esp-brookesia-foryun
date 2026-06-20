@@ -24,7 +24,7 @@ devices:
       bits_per_pixel: 16
       io_spi_config:
         cs_gpio_num: 11                  # LCD_QSPI_CS
-        dc_gpio_num: 17                  # BSP keeps DC on GPIO17
+        # No dc_gpio_num: ST77916 is QSPI and needs no DC line. GPIO17 is actually I2S_WS.
         pclk_hz: 40000000
         spi_mode: 0
         lcd_cmd_bits: 32
@@ -70,3 +70,38 @@ devices:
           clk: 4                         # SDMMC_SCK
           cmd: 5                         # SDMMC_CMD
           d0: 3                          # SDMMC_D0
+
+  - name: audio_dac
+    chip: es8311
+    type: audio_codec
+    version: default
+    config:
+      adc_enabled: false
+      dac_enabled: true
+      dac_max_channel: 1
+      dac_channel_mask: "1"            # left enable
+      dac_init_gain: 0                   # dB
+      mclk_enabled: true
+    peripherals:
+      - name: gpio_pa_control            # PA enable, active-high, GPIO45
+        gain: 6                          # dB
+        active_level: 1
+      - name: i2s_audio_out
+      - name: i2c_master               # codec control I2C, shared with touch/IMU
+        address: 0x30                  # ES8311 7-bit 0x18 << 1 (8-bit write addr)
+        frequency: 400000              # Hz
+
+  - name: audio_adc
+    chip: es8311                        # ES8311 single-chip full-duplex: same codec does DAC + ADC.
+    type: audio_codec                   # MIC is wired to ES8311 ADC_MIC1P/N (schematic page 5).
+    version: default                    # ES7210 is an unpopulated schematic option; the fitted
+    config:                             # main mic is wired to the ES8311 ADC.
+      adc_enabled: true
+      adc_max_channel: 2                # ES8311: ADCL (mic) + DACR (echo ref), see REG44 ADCDAT_SEL
+      adc_channel_mask: "11"            # enable both left and right
+      adc_channel_labels: [RE, FC]      # DAC reference, ADC microphone
+    peripherals:
+      - name: i2s_audio_in              # full-duplex on the same I2S port/pins as audio_dac
+      - name: i2c_master
+        address: 0x30
+        frequency: 400000

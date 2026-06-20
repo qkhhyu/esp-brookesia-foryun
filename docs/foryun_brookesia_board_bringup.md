@@ -53,7 +53,7 @@
 | `LCD_QSPI_D3` | GPIO14 |
 | `LCD_RST` | GPIO39 |
 | `LCD_BLK` | GPIO46 |
-| `LCD_DC` | GPIO17 |
+| `LCD_DC` | 无独立引脚（QSPI 命令模式不需要 DC） |
 
 ### CST816S 触摸
 
@@ -77,11 +77,26 @@
 | `SDMMC_D2` | GPIO7 | 暂未启用 |
 | `SDMMC_D3` | GPIO6 | 暂未启用 |
 
-### 目前暂缓的外设
+### QMI8658A IMU
 
-音频还没有放进第一版 foryun 板型。原因是当前最小目标是先点亮屏幕；外部 BSP 里的音频引脚存在和 LCD 复位等信号共享/冲突的可疑点，需要在显示闭环后单独核对。
+2026-06-19 使用 `pdftotext -layout` 从原理图确认，板上 IMU 是 `QMI8658A`，和触摸共用 I2C 总线：
 
-QMI8658A IMU 后续再补，优先确认 I2C 地址、`IMU_INT1/IMU_INT2`、供电域和中断触发方式。
+| 信号 | GPIO / 连接 |
+| --- | --- |
+| `I2C_SDA` | GPIO8 / `TP_SDA` |
+| `I2C_SCL` | GPIO9 / `TP_SCL` |
+| `IMU_INT1` | GPIO42 |
+| `IMU_INT2` | 原理图有芯片侧网名，暂未在 MCU 侧确认到 GPIO |
+
+实测 I2C 扫描结果：
+
+```text
+I2C scan on i2c_master found 3 device(s): 0x15,0x18,0x6B
+QMI8658A candidate address 0x6A probe: ESP_ERR_NOT_FOUND
+QMI8658A candidate 0x6B: WHO_AM_I ret=ESP_OK value=0x05, REVISION ret=ESP_OK value=0x7C
+```
+
+这说明 QMI8658A 的 7-bit I2C 地址是 `0x6B`，`WHO_AM_I=0x05` 符合预期。后续采样、动态显示和实测结果见“2026-06-19 QMI8658A 采样验证”及“2026-06-20 IMU/触摸实时仪表盘上屏”。
 
 ## 当前新增板型
 
@@ -97,33 +112,31 @@ hal/brookesia_hal_boards/boards/foryun/foryun_smartring_plus_1_85
 examples/service/device/sdkconfig.ci.board.foryun_smartring_plus_1_85
 ```
 
-这套板型当前只启用：
+这套板型当前启用：
 
 - `display_lcd`：ST77916 QSPI，360 x 360。
 - `lcd_brightness`：LEDC 背光，GPIO46。
 - `lcd_touch`：CST816S，I2C GPIO8/GPIO9。
 - `LittleFS`：用于保留 device 示例的存储查询能力。
 - `fs_sdcard`：SDMMC 1-bit，GPIO4/GPIO5/GPIO3。
+- `audio_dac`：ES8311 DAC 放音，I2S + 共享 codec I2C。
+- `audio_adc`：ES8311 ADC 单麦录音，与 DAC 共用 I2S 全双工。
 
-当前刻意禁用了：
-
-- audio device
-- power battery
-
-这样做是为了减少变量，先验证 LCD/背光/触摸。
+当前未启用 power battery；原理图中的 ES7210 四麦阵列方案在此版本实物上未贴片。
 
 ## 当前测试程序状态
 
-`examples/service/device/main/main.cpp` 已经临时改成触摸方向确认测试：
+`examples/service/device/main/main.cpp` 当前是外设 bring-up 实时仪表盘：
 
 - 强制设置亮度 100。
 - 强制打开背光。
-- 绘制固定四象限参考图：左上红、右上绿、左下蓝、右下白，中间黑块。
-- 进入 CST816S 坐标日志循环，串口持续打印触摸点坐标。
+- 实时显示 QMI8658A 加速度、陀螺仪和温度。
+- 实时显示 CST816S 触摸坐标；触摸下半屏触发一次 PCM 放音。
+- 实时读取 ES8311 ADC，并显示麦克风峰值电平条。
 - 在绘图前查询 Storage 文件系统，确认 LittleFS 和 SD 卡挂载状态。
 - 不再继续 audio/power/reset，避免 `app_main` 返回后 HAL deinit，把背光和 LCD 关掉。
 
-这是一个 bring-up 临时改动。等触摸方向、镜像、旋转确认后，再恢复或整理成更干净的最小验屏示例。
+这是一个 bring-up 临时程序；LCD、触摸、SD、IMU、放音和录音均已实测通过，后续可整理成独立外设示例或恢复正常 service demo。
 
 ## 构建状态
 
@@ -146,8 +159,8 @@ $env:PATH='D:\Espressif\python_env\idf5.5_py3.11_env\Scripts;D:\Espressif\tools\
 构建结果：
 
 - `Project build complete`
-- app 大小约 `0x15dee0`
-- 16MB 分区下 app partition 仍有约 73% 空余
+- 2026-06-20 最新 app 大小 `0x1a3db0`
+- 16MB 分区下最小 app partition 仍有约 67% 空余
 
 当前生成的烧录命令等价于：
 
@@ -340,10 +353,152 @@ joltwallet__littlefs
 4. 如果背光亮但没有画面，再考虑把 `setup_device.c` 里的 ST77916 初始化表切换为外部 LVGL BSP 的 `USE_OLD_LCD=0` 新屏初始化序列。
 5. 再检查 QSPI 相序、`lcd_cmd_bits=32`、QSPI D0-D3 顺序和 LCD reset 极性。
 
+## 2026-06-19 QMI8658A 采样验证
+
+烧录当前采样版固件后，QMI8658A 采样链路已闭环，accel/gyro/temp 数值都符合物理预期。I2C scan 仍稳定为 `0x15,0x18,0x6B`，`WHO_AM_I=0x05` @ `0x6B`。
+
+实测样本（板子平放静止）：
+
+```text
+QMI8658A sample #0: accel_mg=(37.60, 25.15, -1014.65), gyro_dps=(3.95, 3.33, -0.44), temp_c=31.92
+QMI8658A sample #1: accel_mg=(39.06, 25.39, -1019.04), gyro_dps=(4.33, 3.86, -0.22), temp_c=31.92
+QMI8658A sample #2: accel_mg=(32.96, 20.75, -1018.31), gyro_dps=(3.89, 3.95, -0.44), temp_c=31.95
+```
+
+判读：
+
+- accel Z ≈ -1015 mg（约 -1g），X/Y ≈ 0：符合平放时重力作用在单轴上的物理预期，方向取决于芯片贴装朝向，属正常。
+- temp ≈ 31.9°C：合理的芯片自热温度。
+- gyro 三轴 ≈ 0（带几 dps 零偏）：静止正常。
+
+这次同时修正了 `main.cpp` 里 QMI8658A 配置函数的两处寄存器值（当前函数名为 `qmi8658_configure()`，依据 QMI8658A Datasheet Rev A 的 CTRL1/2/3 bit 定义核对）：
+
+- `CTRL3`：`0x43` → `0x53`。原值 `gFS=100` 实际是 ±256 dps，但换算常数按 ±512 dps（64 LSB/dps），导致 gyro 被算大 2 倍。改为 `0x53`（`gFS=101`=±512 dps）后与常数匹配。
+- `CTRL1`：`0x60` → `0x40`。原值 `BE=1`（大端读），但 `parse_le_i16()` 按小端解析，端序不自洽。改为 `0x40`（`BE=0` 小端、`ADDR_AI=1` 自增）后解析名实相符。
+- `CTRL2=0x23`（`aFS=010`=±8g、`aODR=0011`=1000Hz）原值正确，未动，与 `ACCEL_8G_LSB_DIV=4096` 匹配。
+
+修正后 accel/temp/gyro 三项的实测数值才合理，确认这两处改动是必要且正确的。不要把 `CTRL1` 改回 `0x60`、也不要把 `CTRL3` 改回 `0x43`。
+
+烧录命令（新电脑环境）：
+
+```bash
+source /home/zyu/esp/esp-idf/export.sh
+cd examples/service/device
+idf.py -B ../../5.5/build_esp32s3_foryun_smartring_plus_1_85 build
+idf.py -B ../../5.5/build_esp32s3_foryun_smartring_plus_1_85 -p /dev/ttyACM0 flash
+```
+
+`idf.py monitor` 在无 TTY 的环境（脚本/后台）会报 `Monitor requires standard input to be attached to TTY`，改用 pyserial 直读 `/dev/ttyACM0@115200`，并用 DTR/RTS 翻转触发 hard reset 来重新抓启动日志。
+
+## 2026-06-20 IMU/触摸实时仪表盘上屏
+
+把屏幕从静态四象限参考图升级成实时调试仪表盘。`main.cpp` 里：
+
+- 新增自绘 5x7 点阵字体（公有领域表 `kFont5x7`）和 `draw_text()`：每行文字画到一个预填背景色的 RGB565 buffer 再 `draw_bitmap`，自擦除、无闪烁，支持 scale 像素复制放大。
+- 把 QMI8658A 拆成 `qmi8658_acquire()` / `qmi8658_configure()` / `qmi8658_read_sample()` 三段，dashboard 持久持有 I2C handle，循环里每 ~150ms 采一次。
+- 新增 `run_imu_touch_dashboard()`：上半屏 IMU（accel 绿/gyro 青/temp，标题黄），下半屏触摸 X/Y/P + LIVE/NO TOUCH。仅当某行字符串变化时才重画，省 QSPI 带宽。app_main 直接进它（死循环占住，不返回，避免 deinit 关屏）。
+- 删掉旧的 `draw_touch_reference_pattern()` 和 `run_touch_coordinate_logger()`。
+
+实测：板子平放时 az≈-1016 mg、ax/ay≈0、gyro≈0、T≈32.8°C；晃动板子时 accel 轴值和 gyro dps 明显跟随姿态变化，刷新稳定。这同时验证了 LCD 动态局部刷新链路（此前只验证过静态刷色块）。串口同步打印 `IMU ax=.. ay=.. az=.. mg | gx=.. gy=.. gz=.. dps | T=..C`。
+
+显示约定（供后续维护）：RGB565 高字节在前（big-endian，与 `data_endian=BIG` 一致）；`put_pixel_be()` 写 `buf[0]=hi, buf[1]=lo`。`hal::get_first_interface<DisplayPanelIface>()` 返回 `shared_ptr`，传给函数用 `.get()` 取裸指针。`draw_bitmap` 是非 const 方法，所以绘制辅助函数的 panel 参数不能加 const。
+
+### 圆屏裁切 + 闪烁修复
+
+第一版左对齐（x=12）时，IMU 顶部标题/`A X/A Y` 行和触摸底部 `Y/P/NO TOUCH` 行被圆屏边角裁切（圆心 180,180、半径 180，左缘列 x=12 在 y 远离 180 处落在圆外）。改成**水平居中**（`draw_text_centered()`，行顶 y 用几何算到每行四角都在圆内）解决裁切。
+
+居中又带来两个问题，已分别处理：
+
+- **居中数字宽度变化时 x 偏移，旧行像素残留** → `draw_text_centered_if_changed()` 重画前先 `fill_display_panel_rect_solid_color` 擦一整条全宽（360×行高）背景，再居中画字。
+- **IMU 6 行每帧都在变（传感器噪声），每行擦 360 全宽 + 画字，肉眼可见从上到下的闪屏** → IMU 数据行改回**固定左 x=80** 的左对齐（`draw_text_fixed_if_changed()`，不擦全宽，靠 `draw_text` 自带的 glyph-block 背景预填自擦除）。关键是数字用定宽格式（`%+6.0fmg`/`%+6.1fdps`），位数恒定 → 宽度恒定 → 新字块完全覆盖旧字块，无残留无闪烁。x=80 保证最宽行（`G Z:+NN.N T:NN.NC`）右端也在圆内。代价：A 行和 G 行左缘对齐（比居中更整齐），只是不再严格居中——可接受。
+- 触摸行变化不频繁，仍用居中 + 全宽擦除，无闪烁问题。
+
+结论：**IMU 区固定左对齐 x=80 + 定宽数字 + 自擦除；标题/触摸区居中。** 不要把 IMU 行改回居中（会重新引入闪屏），也不要把 x 改回 12（会裁切）。
+
+## 2026-06-20 音频引脚核对
+
+用 pymupdf（装在 IDF venv `~/.espressif/python_env/idf5.5_py3.12_env`，系统 Python 受 PEP668 限制）抽取 `SCH_SmartRing-Plus_2025-11-18.pdf`，原理图包含 **ES8311 + ES7210 预留设计**。后续实物确认当前版本只贴 ES8311，主麦克风接 ES8311 ADC；原理图里 I2S 有两套引脚分配（疑似两个 PCB 版本），**实物确认用方案 A**：
+
+| 信号 | GPIO | 说明 |
+| --- | --- | --- |
+| I2S_WS（LRCK） | GPIO17 | |
+| I2S_DI（←ES8311 ADC 麦数据） | GPIO18 | |
+| I2S_MCLK | GPIO48 | |
+| I2S_BCK（BCLK） | GPIO21 | |
+| I2S_DO（→ES8311 喇叭数据） | GPIO16 | |
+| PA_CTRL（功放使能） | GPIO45 | |
+| codec 控制 I2C | 复用 `i2c_master`（GPIO8 SDA / GPIO9 SCL） | 与触摸/IMU 同一根总线 |
+
+codec I2C 复用触摸那根总线这一点，由 I2C scan 印证：scan 一直读到 `0x15, 0x18, 0x6B` 三个地址——`0x15`=CST816S 触摸（7-bit，board 登记的 0x2a 是 8-bit 写地址）、`0x6B`=QMI8658A IMU、**`0x18`=ES8311**（ES8311 默认 7-bit 地址）。所以 **ES8311 不需要单独的 codec I2C**，当前配置直接复用这根总线。
+
+这套引脚都不与已验证引脚（LCD 10-15/39/46、Touch 8/9/40/41、SD 3/4/5、IMU 8/9/42）冲突。
+
+**GPIO17 的"冲突"已查清——其实不冲突**：ST77916 是 QSPI LCD，不需要独立 DC 引脚；原理图里 LCD 信号只有 `LCD_QSPI_SCL/CS/D0-D3/RST/BLK/TE`，**没有 `LCD_DC` 网名**。原 `board_devices.yaml` 的 `dc_gpio_num: 17` 是旧 SPI 屏配置的冗余错误项，现已删除；GPIO17 实际归 I2S_WS。
+
+**ES7210 没读到（scan 里没有 0x41）**：后续实物检查确认当前板未贴 ES7210，它只是原理图中的四麦阵列预留方案；当前录音走 ES8311 ADC，详见后文录音验证。
+
+## 2026-06-20 ES8311 放音已启用并验证
+
+按确认的方案 A 引脚启用 ES8311 放音：
+
+- `board_devices.yaml`：删掉 `display_lcd` 里冗余的 `dc_gpio_num: 17`（GPIO17 实际是 I2S_WS）；新增 `audio_dac` device（chip `es8311`，codec I2C 复用 `i2c_master`，**地址用 8-bit 写地址 `0x30`** = 7-bit 0x18<<1；PA_CTRL 引用 `gpio_pa_control`，active_level=1，gain=6）。
+- `board_peripherals.yaml`：新增 `i2s_audio_out`（format `std-out`，pins mclk=48/bclk=21/ws=17/dout=16/din=18，sample_rate 48000/16bit/stereo）+ `i2s_audio_in`（同 config anchor，format `std-in`，供 ES8311 ADC 录音）+ `gpio_pa_control`（pin 45，OUTPUT，default_level 1）。
+- `sdkconfig.defaults.board`：`CONFIG_BROOKESIA_HAL_ADAPTOR_ENABLE_AUDIO_DEVICE=y` + `...AUDIO_ENABLE_CODEC_PLAYER_IMPL=y`。
+- **改 board yaml 后必须重新生成**：`rm -rf components/gen_bmgr_codes sdkconfig board_manager.defaults && idf.py gen-bmgr-config -b foryun_smartring_plus_1_85`，否则增量 build 会认为"sdkconfig 与 board 生成一致"而不重新生成（仍用旧的 4 设备代码，看不到 audio_dac）。生成成功会报 "Successfully validated 5 devices"。
+- codec 组件 `espressif/esp_codec_dev` 由 esp_board_manager 在 `ESP_BOARD_DEV_AUDIO_CODEC_SUPPORT=y` 时自动拉取，无需手动加 dependencies 或补 REQUIRES。
+
+`main.cpp` dashboard 里加了触摸触发播放：dashboard 初始化时拿 `AudioCodecPlayerIface` 并 open 一次、设音量 60；主循环里检测触摸下降沿（释放→按下），起一个 `boost::thread`（detach）调 `player_iface->write_data(pcm)` 播放 `/littlefs/audio.pcm`（67618 字节），后台线程播放不阻塞 dashboard 刷新。点屏幕下半部分即触发一次播放。
+
+实测启动日志（软件链路全通）：
+
+```text
+I2S[0] STD, TX, ws: 17, bclk: 21, dout: 16, din: 18
+ES8311: Work in Slave mode
+Successfully initialized codec: audio_dac
+Device audio_dac initialized
+Set PA state: on                          ← PA_CTRL(GPIO45) 已拉高
+Registered interface 'Audio:CodecPlayer'
+Adev_Codec: Open codec device OK
+Set volume: 75 / 60
+Dashboard: audio player ready (67618 bytes PCM); touch the bottom half to play
+```
+
+**已验证**：触摸下半屏可听到 `/littlefs/audio.pcm` 的声音，ES8311 放音全链路（I2S → ES8311 codec → PA 功放 GPIO45 → 喇叭）闭环。
+
+## 2026-06-20 ES8311 录音已启用并验证（单芯片全双工）
+
+板上主麦克风接在 **ES8311 的 ADC（ADC_MIC1P/N）** 上（原理图 page 5，MIC 元件 ZTS6216）。ES8311 自带单通道 ADC，录音用 ES8311 的 ADC 即可——和放音共用同一颗 codec，单芯片全双工。
+
+**这版板没有 ES7210**（实物确认未贴片，不是没上电）。原理图 page 10 虽画了 ES7210（标注 I2C 0x41）作为 4 麦阵列 ADC 的预留设计，但实际 BOM 没装，所以 I2C scan 永远扫不到 0x41。录音只走 ES8311 的 ADC（单麦），不存在"试 ES7210"的选项。
+
+参考模板：`waveshare/esp32_s3_touch_amoled_1_8`（正是单颗 ES8311 同时做 DAC+ADC），而非 `esp_box_3`（那是 ES8311+ES7210 两颗）。
+
+配置：
+
+- `board_devices.yaml`：在 `audio_dac` 后加 `audio_adc`（同样 `chip: es8311`，`adc_enabled: true`，`adc_max_channel: 2`，`adc_channel_mask: "11"`，peripherals 用 `i2s_audio_in` + 同一 `i2c_master` 地址 0x30）。
+- `sdkconfig.defaults.board`：加 `...AUDIO_ENABLE_CODEC_RECORDER_IMPL=y` + `...RECORDER_BITS=16`/`CHANNELS=1`/`SAMPLE_RATE=16000`/`MIC_LAYOUT="FC"`/`GENERAL_GAIN="30.0"`/`CHANNEL_GAINS="{}"`。
+- 重新 `gen-bmgr-config`（报 "Successfully validated 6 devices"）+ build + flash。
+
+`main.cpp` dashboard 加了 MIC 电平条：每轮读 512 字节（256 个 int16 样本），算峰值，画成 `MIC:[####......]`（10 段，# 随音量）。对着麦克风说话/吹气时电平条跳动。
+
+实测启动日志：
+
+```text
+I2S[0] STD, RX, ws: 17, bclk: 21, dout: 16, din: 18     ← I2S 接收方向
+ADC over I2S is enabled
+Successfully initialized codec: audio_adc                ← ES8311 ADC 初始化
+Registered interface 'Audio:CodecRecorder'
+STD: RX, sample_rate_hz: 16000
+Dashboard: recorder ready (1ch 16bit 16000Hz)
+```
+
+**已验证**：对着 MIC 说话，屏幕 `MIC:[####......]` 电平条明显跳动，ES8311 录音全链路闭环。放音（DAC）与录音（ADC）共用 I2S port 0 全双工，互不冲突。`AudioCodecPlayerIface::write_data`（放音）和 `AudioCodecRecorderIface::read_data`（录音）可同时工作。
+
 ## 当前最重要的下一步
 
-当前 LCD、背光、像素写入、CST816S 初始化、触摸坐标方向和 SDMMC 1-bit 都已经通过。下一步按这个顺序推进：
+**所有计划的外设 bring-up 都已通过**：LCD（含动态刷新）、背光、CST816S 触摸、SDMMC 1-bit、QMI8658A IMU（采样 + 屏幕实时显示）、ES8311 放音 + 录音。bring-up 阶段告一段落。后续可选方向：
 
-1. 把当前 LCD/Touch 基线提交固定。
-2. QMI8658A IMU 后续单独验证 I2C 地址、中断脚和初始化流程。
-3. 音频 codec 最后推进，先不要套用外部 BSP 的 GPIO39/40/41 音频引脚；那组会和当前 LCD/Touch 已验证引脚冲突。
+1. **整理 bring-up 代码**：把 `main.cpp` 的临时 IMU/触摸/音频 dashboard 整理成干净的最小验外设示例，或恢复为正常 service demo；把自绘字体/draw_text 等若要保留，抽成独立 helper。
+2. **ES7210**：这版板未贴片（原理图有预留设计但 BOM 没装），录音单麦走 ES8311 ADC 即可，无需考虑 ES7210。若未来换用带 ES7210 的版本，再按 chip `es7210` / 地址 8-bit `0x82`（=7-bit 0x41）配 `audio_adc`。
+3. **IMU 正式化**：把 QMI8658 轮询采样封装成 board helper 或补 Brookesia IMU HAL/service；考虑 IMU_INT1（GPIO42）中断接入。
+4. **回归基线**：改完 board 配置后（已删 `dc_gpio_num: 17`、加音频），确认 LCD 显示、触摸方向、SD 挂载、IMU 采样都无回归（本轮已确认无回归）。

@@ -1,6 +1,6 @@
 # Peripherals Configuration for Foryun SmartRing-Plus 1.85
 peripherals:
-  # Shared touch/audio I2C bus from SmartRing-Plus schematic.
+  # Shared touch/codec/IMU I2C bus from SmartRing-Plus schematic.
   - name: i2c_master
     type: i2c
     role: master
@@ -9,6 +9,45 @@ peripherals:
       pins:
         sda: 8
         scl: 9
+
+  # I2S for ES8311 playback and capture on the same bus, full-duplex.
+  # Pins from schematic schema A: I2S_WS=GPIO17, I2S_DI=GPIO18, I2S_MCLK=GPIO48,
+  # I2S_BCK=GPIO21, I2S_DO=GPIO16.
+  - name: i2s_audio_out
+    type: i2s
+    format: "std-out"
+    role: master
+    config: &i2s_config
+      port: 0
+      sample_rate_hz: 48000
+      clk_src: "I2S_CLK_SRC_DEFAULT"
+      mclk_multiple: 256
+      data_bit_width: 16
+      slot_mode: "I2S_SLOT_MODE_STEREO"
+      slot_mask: "I2S_STD_SLOT_BOTH"
+      ws_width: 16
+      pins:
+        mclk: 48
+        bclk: 21
+        ws: 17
+        dout: 16
+        din: 18
+
+  - name: i2s_audio_in
+    type: i2s
+    format: "std-in"
+    role: master
+    config: *i2s_config
+
+  # Speaker amplifier (PA) enable. active-high per schematic.
+  - name: gpio_pa_control
+    type: gpio
+    role: io
+    config:
+      pin: 45
+      mode: GPIO_MODE_OUTPUT
+      pull_up: true
+      default_level: 1
 
   # LCD SPI Configuration for ST77916 QSPI.
   - name: spi_display

@@ -5,13 +5,18 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
 #include "boost/json.hpp"
 #include "boost/thread.hpp"
+#include "driver/i2c_master.h"
+#include "esp_board_periph.h"
+#include "esp_err.h"
 #define BROOKESIA_LOG_TAG "Main"
 #include "brookesia/lib_utils.hpp"
 #include "brookesia/service_manager.hpp"
@@ -41,6 +46,28 @@ constexpr uint32_t DEVICE_WAIT_EVENT_TIMEOUT_MS = EXAMPLE_TEST_ACTION_DELAY_MS;
 constexpr uint32_t DISPLAY_COLOR_BAR_REFRESH_LINES = 16;
 constexpr uint32_t DISPLAY_COLOR_BAR_REFRESH_DELAY_MS = 20;
 constexpr const char *AUDIO_PCM_FILE_PATH = "/littlefs/audio.pcm";
+constexpr const char *FORYUN_I2C_PERIPH_NAME = "i2c_master";
+constexpr uint32_t FORYUN_I2C_PROBE_TIMEOUT_MS = 20;
+constexpr uint32_t FORYUN_QMI8658_I2C_FREQ_HZ = 400000;
+constexpr uint8_t QMI8658_REG_WHO_AM_I = 0x00;
+constexpr uint8_t QMI8658_REG_REVISION = 0x01;
+constexpr uint8_t QMI8658_REG_CTRL1 = 0x02;
+constexpr uint8_t QMI8658_REG_CTRL2 = 0x03;
+constexpr uint8_t QMI8658_REG_CTRL3 = 0x04;
+constexpr uint8_t QMI8658_REG_CTRL7 = 0x08;
+constexpr uint8_t QMI8658_REG_TEMP_L = 0x33;
+constexpr uint8_t QMI8658_REG_AX_L = 0x35;
+constexpr uint8_t QMI8658_WHO_AM_I_VALUE = 0x05;
+constexpr float QMI8658_ACCEL_8G_LSB_DIV = 4096.0f;
+constexpr float QMI8658_GYRO_512DPS_LSB_DIV = 64.0f;
+constexpr float QMI8658_TEMP_LSB_DIV = 256.0f;
+
+// Persistent handle for the QMI8658A I2C device. Created by qmi8658_acquire() and held
+// for the lifetime of the dashboard loop so the sensor can be sampled each iteration.
+struct Qmi8658Handle {
+    i2c_master_dev_handle_t i2c_dev = nullptr;
+    bool valid = false;
+};
 
 static bool get_capabilities(DeviceHelper::Capabilities &capabilities);
 static bool get_board_info(DeviceHelper::BoardInfo &info);
@@ -55,10 +82,28 @@ static void log_capability_status(
     const DeviceHelper::Capabilities &capabilities, std::string_view title, std::string_view interface_name
 );
 static bool fill_display_panel_color_bars();
-static bool draw_touch_reference_pattern();
-static bool run_touch_coordinate_logger();
+static bool draw_text(
+    hal::DisplayPanelIface *panel, uint32_t x, uint32_t y, std::string_view text, uint8_t scale,
+    uint16_t fg_rgb565, uint16_t bg_rgb565
+);
+static bool draw_text_centered(
+    hal::DisplayPanelIface *panel, uint32_t panel_w, uint32_t y, std::string_view text, uint8_t scale,
+    uint16_t fg_rgb565, uint16_t bg_rgb565
+);
+static bool run_imu_touch_dashboard();
 static bool fill_display_panel_rect_solid_color(
     uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint16_t rgb565, std::string_view name
+);
+static bool demo_qmi8658_probe();
+static esp_err_t qmi8658_read_reg(i2c_master_dev_handle_t handle, uint8_t reg, uint8_t &value);
+static esp_err_t qmi8658_write_reg(i2c_master_dev_handle_t handle, uint8_t reg, uint8_t value);
+static esp_err_t qmi8658_read_regs(i2c_master_dev_handle_t handle, uint8_t reg, uint8_t *data, size_t data_size);
+static int16_t qmi8658_parse_le_i16(const uint8_t *data);
+static Qmi8658Handle qmi8658_acquire();
+static esp_err_t qmi8658_configure(i2c_master_dev_handle_t handle);
+static esp_err_t qmi8658_read_sample(
+    i2c_master_dev_handle_t handle, float &accel_x_mg, float &accel_y_mg, float &accel_z_mg,
+    float &gyro_x_dps, float &gyro_y_dps, float &gyro_z_dps, float &temp_c
 );
 static std::span<const uint8_t> get_audio_pcm_payload();
 
@@ -99,19 +144,18 @@ extern "C" void app_main(void)
     BROOKESIA_CHECK_FALSE_EXIT(demo_capabilities(capabilities), "Failed to demo capabilities");
     BROOKESIA_CHECK_FALSE_EXIT(demo_board_info(capabilities), "Failed to demo board info");
     BROOKESIA_CHECK_FALSE_EXIT(demo_storage_query(capabilities), "Failed to demo storage query");
+    demo_qmi8658_probe();
 
     if (has_capability(capabilities, hal::DisplayBacklightIface::NAME)) {
         DeviceHelper::call_function_sync(DeviceHelper::FunctionId::SetDisplayBacklightBrightness, 100.0);
         DeviceHelper::call_function_sync(DeviceHelper::FunctionId::SetDisplayBacklightOnOff, true);
     }
     if (has_capability(capabilities, hal::DisplayPanelIface::NAME)) {
-        draw_touch_reference_pattern();
-    }
-
-    if (has_capability(capabilities, hal::DisplayTouchIface::NAME)) {
-        run_touch_coordinate_logger();
+        // Blocks forever: live IMU + touch dashboard. Must not return (returning would
+        // trigger shutdown_guard and deinit the display/backlight).
+        run_imu_touch_dashboard();
     } else {
-        BROOKESIA_LOGW("Display touch is not available; keep display on for inspection");
+        BROOKESIA_LOGW("Display panel is not available; keep running for inspection");
         while (true) {
             boost::this_thread::sleep_for(boost::chrono::seconds(10));
         }
@@ -285,115 +329,707 @@ static bool fill_display_panel_color_bars()
     return true;
 }
 
-static bool draw_touch_reference_pattern()
+// ---- Live IMU + touch dashboard ----
+// Top half: QMI8658A accel/gyro/temp. Bottom half: last touch x/y/pressure + state.
+// The visible area is a circle inscribed in the 360x360 framebuffer. Titles and touch rows
+// are centered; frequently changing IMU rows use a fixed safe x position to avoid flicker.
+namespace {
+constexpr uint32_t DASH_PANEL_W = 360;
+constexpr uint32_t DASH_PANEL_H = 360;
+// IMU data rows use a fixed left x (not centered) so the label column ("A X:"/"G X:") stays
+// aligned across rows and the value column doesn't shift as digits change. This avoids the
+// per-frame full-width background erase that centered rows need, which caused a visible
+// top-to-bottom repaint flicker on the 6 always-changing IMU rows. x=80 keeps every row's
+// widest value inside the circular visible area.
+constexpr uint32_t DASH_IMU_DATA_X = 80;
+constexpr uint16_t DASH_COLOR_BG = 0x0000;     // black
+constexpr uint16_t DASH_COLOR_TITLE = 0xFFE0;  // yellow
+constexpr uint16_t DASH_COLOR_ACCEL = 0x07E0;  // green
+constexpr uint16_t DASH_COLOR_GYRO = 0x07FF;   // cyan
+constexpr uint16_t DASH_COLOR_TEMP = 0xFFFF;   // white
+constexpr uint16_t DASH_COLOR_VALUE = 0xFFFF;  // white
+constexpr uint16_t DASH_COLOR_OK = 0x07E0;     // green (LIVE)
+constexpr uint16_t DASH_COLOR_DIM = 0x8410;    // gray (NO TOUCH / no IMU)
+constexpr uint16_t DASH_COLOR_MIC = 0xF800;    // red (mic level bar)
+
+constexpr uint32_t IMU_TITLE_Y = 4;
+constexpr uint32_t IMU_NOIMU_Y = 33;
+constexpr uint32_t IMU_ROW_Y_BASE = 40;
+constexpr uint32_t IMU_ROW_DY = 22;
+constexpr uint8_t IMU_TITLE_SCALE = 3;
+constexpr uint8_t IMU_ROW_SCALE = 2;
+
+constexpr uint32_t TOUCH_TITLE_Y = 178;
+constexpr uint32_t TOUCH_VAL_Y_BASE = 210;
+constexpr uint32_t TOUCH_VAL_DY = 28;
+constexpr uint32_t TOUCH_STATE_Y = 296;
+constexpr uint32_t MIC_BAR_Y = 322;
+constexpr uint8_t TOUCH_TITLE_SCALE = 3;
+constexpr uint8_t TOUCH_VAL_SCALE = 3;
+constexpr uint8_t TOUCH_STATE_SCALE = 2;
+constexpr uint8_t MIC_BAR_SCALE = 2;
+} // namespace
+
+static void draw_dashboard_static_labels(hal::DisplayPanelIface *panel, bool imu_ok, bool recorder_ok)
+{
+    draw_text_centered(panel, DASH_PANEL_W, IMU_TITLE_Y, "IMU", IMU_TITLE_SCALE, DASH_COLOR_TITLE, DASH_COLOR_BG);
+    if (!imu_ok) {
+        draw_text_centered(panel, DASH_PANEL_W, IMU_NOIMU_Y, "NO IMU", IMU_ROW_SCALE, DASH_COLOR_DIM, DASH_COLOR_BG);
+    }
+    draw_text_centered(panel, DASH_PANEL_W, TOUCH_TITLE_Y, "TOUCH", TOUCH_TITLE_SCALE, DASH_COLOR_TITLE, DASH_COLOR_BG);
+    draw_text_centered(panel, DASH_PANEL_W, TOUCH_STATE_Y, "NO TOUCH", TOUCH_STATE_SCALE, DASH_COLOR_DIM, DASH_COLOR_BG);
+    draw_text_centered(
+        panel, DASH_PANEL_W, MIC_BAR_Y, recorder_ok ? "MIC" : "NO MIC", MIC_BAR_SCALE,
+        DASH_COLOR_MIC, DASH_COLOR_BG
+    );
+}
+
+// Redraw a centered line only when its formatted text changes. Because centered text shifts
+// horizontally when the digit count changes, first paint a background bar across the row's
+// full width to erase the previous (possibly differently-centered) glyphs, then draw the new
+// text. Returns true if the line was repainted.
+static bool draw_text_centered_if_changed(
+    hal::DisplayPanelIface *panel, std::string &last, std::string_view next, uint32_t y, uint8_t scale,
+    uint16_t fg, uint16_t bg
+)
+{
+    if (next == last) {
+        return false;
+    }
+    last.assign(next);
+    const uint8_t eff_scale = (scale == 0) ? 1 : scale;
+    const uint32_t char_h = 7 * eff_scale; // font is 5x7
+    // Erase the full-width row band so leftover pixels from a previously-centered value clear.
+    fill_display_panel_rect_solid_color(0, y, DASH_PANEL_W, y + char_h, bg, "dash row erase");
+    draw_text_centered(panel, DASH_PANEL_W, y, last, eff_scale, fg, bg);
+    return true;
+}
+
+// Redraw a fixed-left line only when its text changes. No full-width erase: draw_text prefills
+// its own glyph block with bg, and since x is fixed the new block overlaps the old one, so old
+// pixels are overwritten. Use this for rows that change every frame (IMU) to avoid flicker.
+static bool draw_text_fixed_if_changed(
+    hal::DisplayPanelIface *panel, std::string &last, std::string_view next, uint32_t x, uint32_t y,
+    uint8_t scale, uint16_t fg, uint16_t bg
+)
+{
+    if (next == last) {
+        return false;
+    }
+    last.assign(next);
+    draw_text(panel, x, y, last, scale, fg, bg);
+    return true;
+}
+
+static bool run_imu_touch_dashboard()
 {
     auto [panel_name, panel_iface] = hal::get_first_interface<hal::DisplayPanelIface>();
     BROOKESIA_CHECK_FALSE_RETURN(panel_iface != nullptr, false, "Display panel interface is not available");
 
-    const auto &info = panel_iface->get_info();
-    BROOKESIA_CHECK_FALSE_RETURN(
-        info.pixel_format == hal::DisplayPanelIface::PixelFormat::RGB565, false,
-        "Unsupported display pixel format for touch reference: %1%", BROOKESIA_DESCRIBE_TO_STR(info.pixel_format)
-    );
+    auto [touch_name, touch_iface] = hal::get_first_interface<hal::DisplayTouchIface>();
 
-    const uint32_t mid_x = info.h_res / 2;
-    const uint32_t mid_y = info.v_res / 2;
-    BROOKESIA_CHECK_FALSE_RETURN(
-        fill_display_panel_rect_solid_color(0, 0, mid_x, mid_y, 0xF800, "top-left red"), false,
-        "Failed to draw top-left touch reference"
-    );
-    BROOKESIA_CHECK_FALSE_RETURN(
-        fill_display_panel_rect_solid_color(mid_x, 0, info.h_res, mid_y, 0x07E0, "top-right green"), false,
-        "Failed to draw top-right touch reference"
-    );
-    BROOKESIA_CHECK_FALSE_RETURN(
-        fill_display_panel_rect_solid_color(0, mid_y, mid_x, info.v_res, 0x001F, "bottom-left blue"), false,
-        "Failed to draw bottom-left touch reference"
-    );
-    BROOKESIA_CHECK_FALSE_RETURN(
-        fill_display_panel_rect_solid_color(mid_x, mid_y, info.h_res, info.v_res, 0xFFFF, "bottom-right white"), false,
-        "Failed to draw bottom-right touch reference"
-    );
+    Qmi8658Handle qmi = qmi8658_acquire();
+    bool imu_ok = false;
+    if (qmi.valid) {
+        const esp_err_t cfg_ret = qmi8658_configure(qmi.i2c_dev);
+        if (cfg_ret != ESP_OK) {
+            BROOKESIA_LOGW("Dashboard: failed to configure QMI8658A: %s", esp_err_to_name(cfg_ret));
+        } else {
+            imu_ok = true;
+        }
+    } else {
+        BROOKESIA_LOGW("Dashboard: QMI8658A not acquired; IMU area will show NO IMU");
+    }
+    if (!touch_iface) {
+        BROOKESIA_LOGW("Dashboard: touch interface not available; touch area stays NO TOUCH");
+    }
 
-    const uint32_t center_half = std::max<uint32_t>(12, std::min(info.h_res, info.v_res) / 16);
-    BROOKESIA_CHECK_FALSE_RETURN(
-        fill_display_panel_rect_solid_color(
-            mid_x - center_half, mid_y - center_half, mid_x + center_half, mid_y + center_half, 0x0000,
-            "center black"
-        ),
-        false, "Failed to draw center touch reference"
-    );
+    // Audio player: open once, reused for touch-triggered playback of /littlefs/audio.pcm.
+    auto [player_name, player_iface] = hal::get_first_interface<hal::AudioCodecPlayerIface>();
+    std::span<const uint8_t> pcm_payload;
+    if (player_iface != nullptr) {
+        hal::AudioCodecPlayerIface::Config player_config{
+            .bits = AUDIO_PCM_BITS,
+            .channels = AUDIO_PCM_CHANNELS,
+            .sample_rate = AUDIO_PCM_SAMPLE_RATE,
+        };
+        if (player_iface->open(player_config)) {
+            DeviceHelper::call_function_sync(DeviceHelper::FunctionId::SetAudioPlayerVolume, 60.0);
+            pcm_payload = get_audio_pcm_payload();
+            BROOKESIA_LOGI(
+                "Dashboard: audio player ready (%1% bytes PCM); touch the bottom half to play",
+                pcm_payload.size()
+            );
+        } else {
+            BROOKESIA_LOGW("Dashboard: failed to open audio player; touch playback disabled");
+            player_iface = nullptr;
+        }
+    } else {
+        BROOKESIA_LOGW("Dashboard: audio player interface not available; touch playback disabled");
+    }
+    auto audio_playing = std::make_shared<std::atomic_bool>(false);
 
-    BROOKESIA_LOGI(
-        "Touch reference pattern drawn: TL=red, TR=green, BL=blue, BR=white, center=black; size=%1%x%2%",
-        info.h_res, info.v_res
-    );
-    BROOKESIA_LOGI(
-        "Touch test hints: top-left should be near (0,0), top-right near (%1%,0), bottom-left near (0,%2%), "
-        "bottom-right near (%1%,%2%), center near (%3%,%4%)",
-        info.h_res - 1, info.v_res - 1, mid_x, mid_y
-    );
+    // Audio recorder (ES8311 ADC): open once, read mic samples each loop to show a level bar.
+    auto [recorder_name, recorder_iface] = hal::get_first_interface<hal::AudioCodecRecorderIface>();
+    bool recorder_ok = false;
+    if (recorder_iface != nullptr) {
+        recorder_ok = recorder_iface->open();
+        if (recorder_ok) {
+            recorder_iface->set_general_gain(30.0f);
+            BROOKESIA_LOGI(
+                "Dashboard: recorder ready (%1%ch %2%bit %3%Hz)", recorder_iface->get_info().channels,
+                recorder_iface->get_info().bits, recorder_iface->get_info().sample_rate
+            );
+        } else {
+            BROOKESIA_LOGW("Dashboard: failed to open recorder; mic level disabled");
+        }
+    } else {
+        BROOKESIA_LOGW("Dashboard: recorder interface not available; mic level disabled");
+    }
+    constexpr size_t MIC_SAMPLE_BYTES = 512; // 256 x int16 samples per read
+    std::vector<uint8_t> mic_buf(MIC_SAMPLE_BYTES, 0);
+    std::string last_mic;
+
+    // Clear screen and draw static labels once.
+    fill_display_panel_rect_solid_color(0, 0, 360, 360, DASH_COLOR_BG, "dashboard background");
+    draw_dashboard_static_labels(panel_iface.get(), imu_ok, recorder_ok);
+
+    std::string last_ax, last_ay, last_az, last_gx, last_gy, last_gz_temp;
+    std::string last_tx, last_ty, last_tp, last_tstate = "NO TOUCH";
+    bool was_pressed = false;
+
+    while (true) {
+        if (imu_ok) {
+            float ax = 0, ay = 0, az = 0, gx = 0, gy = 0, gz = 0, tc = 0;
+            if (qmi8658_read_sample(qmi.i2c_dev, ax, ay, az, gx, gy, gz, tc) == ESP_OK) {
+                char line[32] = {};
+                std::snprintf(line, sizeof(line), "A X:%+6.0fmg", static_cast<double>(ax));
+                bool changed = draw_text_fixed_if_changed(
+                    panel_iface.get(), last_ax, line, DASH_IMU_DATA_X, IMU_ROW_Y_BASE + 0 * IMU_ROW_DY, IMU_ROW_SCALE,
+                    DASH_COLOR_ACCEL, DASH_COLOR_BG
+                );
+                std::snprintf(line, sizeof(line), "A Y:%+6.0fmg", static_cast<double>(ay));
+                changed |= draw_text_fixed_if_changed(
+                    panel_iface.get(), last_ay, line, DASH_IMU_DATA_X, IMU_ROW_Y_BASE + 1 * IMU_ROW_DY, IMU_ROW_SCALE,
+                    DASH_COLOR_ACCEL, DASH_COLOR_BG
+                );
+                std::snprintf(line, sizeof(line), "A Z:%+6.0fmg", static_cast<double>(az));
+                changed |= draw_text_fixed_if_changed(
+                    panel_iface.get(), last_az, line, DASH_IMU_DATA_X, IMU_ROW_Y_BASE + 2 * IMU_ROW_DY, IMU_ROW_SCALE,
+                    DASH_COLOR_ACCEL, DASH_COLOR_BG
+                );
+                std::snprintf(line, sizeof(line), "G X:%+6.1fdps", static_cast<double>(gx));
+                changed |= draw_text_fixed_if_changed(
+                    panel_iface.get(), last_gx, line, DASH_IMU_DATA_X, IMU_ROW_Y_BASE + 3 * IMU_ROW_DY, IMU_ROW_SCALE,
+                    DASH_COLOR_GYRO, DASH_COLOR_BG
+                );
+                std::snprintf(line, sizeof(line), "G Y:%+6.1fdps", static_cast<double>(gy));
+                changed |= draw_text_fixed_if_changed(
+                    panel_iface.get(), last_gy, line, DASH_IMU_DATA_X, IMU_ROW_Y_BASE + 4 * IMU_ROW_DY, IMU_ROW_SCALE,
+                    DASH_COLOR_GYRO, DASH_COLOR_BG
+                );
+                std::snprintf(line, sizeof(line), "G Z:%+5.1f T:%4.1fC", static_cast<double>(gz), static_cast<double>(tc));
+                changed |= draw_text_fixed_if_changed(
+                    panel_iface.get(), last_gz_temp, line, DASH_IMU_DATA_X, IMU_ROW_Y_BASE + 5 * IMU_ROW_DY, IMU_ROW_SCALE,
+                    DASH_COLOR_GYRO, DASH_COLOR_BG
+                );
+                if (changed) {
+                    BROOKESIA_LOGI(
+                        "IMU ax=%+.0f ay=%+.0f az=%+.0f mg | gx=%+.1f gy=%+.1f gz=%+.1f dps | T=%.1fC",
+                        static_cast<double>(ax), static_cast<double>(ay), static_cast<double>(az),
+                        static_cast<double>(gx), static_cast<double>(gy), static_cast<double>(gz), static_cast<double>(tc)
+                    );
+                }
+            }
+        }
+
+        if (touch_iface != nullptr) {
+            std::vector<hal::DisplayTouchIface::Point> points;
+            const bool touched = touch_iface->read_points(points) && !points.empty();
+            bool play_touch = false;
+            if (touched) {
+                const auto &p = points.front();
+                play_touch = p.y >= static_cast<int>(DASH_PANEL_H / 2);
+                char line[32] = {};
+                std::snprintf(line, sizeof(line), "X:%3d", p.x);
+                draw_text_centered_if_changed(
+                    panel_iface.get(), last_tx, line, TOUCH_VAL_Y_BASE + 0 * TOUCH_VAL_DY, TOUCH_VAL_SCALE,
+                    DASH_COLOR_VALUE, DASH_COLOR_BG
+                );
+                std::snprintf(line, sizeof(line), "Y:%3d", p.y);
+                draw_text_centered_if_changed(
+                    panel_iface.get(), last_ty, line, TOUCH_VAL_Y_BASE + 1 * TOUCH_VAL_DY, TOUCH_VAL_SCALE,
+                    DASH_COLOR_VALUE, DASH_COLOR_BG
+                );
+                std::snprintf(line, sizeof(line), "P:%3d", p.pressure);
+                draw_text_centered_if_changed(
+                    panel_iface.get(), last_tp, line, TOUCH_VAL_Y_BASE + 2 * TOUCH_VAL_DY, TOUCH_VAL_SCALE,
+                    DASH_COLOR_VALUE, DASH_COLOR_BG
+                );
+                draw_text_centered_if_changed(
+                    panel_iface.get(), last_tstate, "LIVE", TOUCH_STATE_Y, TOUCH_STATE_SCALE, DASH_COLOR_OK,
+                    DASH_COLOR_BG
+                );
+            } else if (last_tstate != "NO TOUCH") {
+                draw_text_centered_if_changed(
+                    panel_iface.get(), last_tstate, "NO TOUCH", TOUCH_STATE_Y, TOUCH_STATE_SCALE,
+                    DASH_COLOR_DIM, DASH_COLOR_BG
+                );
+            }
+
+            // Falling edge (released -> pressed) on the bottom half triggers a one-shot playback
+            // on a background thread so the dashboard refresh keeps running.
+            if (play_touch && !was_pressed && (player_iface != nullptr) && !pcm_payload.empty() &&
+                    !audio_playing->exchange(true)) {
+                BROOKESIA_LOGI("Dashboard: touch-triggered audio playback start");
+                boost::thread([player_iface, pcm_payload, audio_playing]() {
+                    if (!player_iface->write_data(pcm_payload.data(), pcm_payload.size())) {
+                        BROOKESIA_LOGW("Dashboard: audio write_data failed");
+                    }
+                    audio_playing->store(false);
+                }).detach();
+            }
+            was_pressed = touched;
+        }
+
+        // Mic level bar: read a chunk of ES8311 ADC samples, compute peak amplitude, render as
+        // MIC:[####......] (10 segments). Speak/blow into the mic to see it move.
+        if (recorder_ok && (recorder_iface != nullptr)) {
+            if (recorder_iface->read_data(mic_buf.data(), mic_buf.size())) {
+                int32_t peak = 0;
+                for (size_t i = 0; i + 1 < mic_buf.size(); i += 2) {
+                    const int16_t s = static_cast<int16_t>((uint16_t)mic_buf[i] | ((uint16_t)mic_buf[i + 1] << 8));
+                    const int32_t a = (s < 0) ? -static_cast<int32_t>(s) : static_cast<int32_t>(s);
+                    if (a > peak) {
+                        peak = a;
+                    }
+                }
+                // Map int16 peak (0..32767) to 0..10 segments (log-ish so quiet rooms aren't empty).
+                int segs = 0;
+                if (peak > 200) {
+                    segs = 1 + static_cast<int>(static_cast<float>(peak) / 32767.0f * 9.0f);
+                    if (segs > 10) {
+                        segs = 10;
+                    }
+                }
+                std::string bar = "MIC:[";
+                for (int i = 0; i < 10; ++i) {
+                    bar += (i < segs) ? '#' : '.';
+                }
+                bar += "]";
+                if (bar != last_mic) {
+                    last_mic = bar;
+                    // Fixed-width string, self-erasing, centered via the centered helper (no flicker
+                    // since width is constant).
+                    fill_display_panel_rect_solid_color(
+                        0, MIC_BAR_Y, DASH_PANEL_W, MIC_BAR_Y + 7 * MIC_BAR_SCALE, DASH_COLOR_BG, "mic erase"
+                    );
+                    draw_text_centered(panel_iface.get(), DASH_PANEL_W, MIC_BAR_Y, last_mic, MIC_BAR_SCALE, DASH_COLOR_MIC, DASH_COLOR_BG);
+                }
+            }
+        }
+
+        boost::this_thread::sleep_for(boost::chrono::milliseconds(150));
+    }
+}
+
+static bool demo_qmi8658_probe()
+{
+    BROOKESIA_LOGI("\n\n--- Demo: QMI8658A Probe ---\n");
+
+    i2c_master_bus_handle_t i2c_bus = nullptr;
+    esp_err_t ret = esp_board_periph_get_handle(FORYUN_I2C_PERIPH_NAME, reinterpret_cast<void **>(&i2c_bus));
+    if (ret != ESP_OK) {
+        BROOKESIA_LOGW(
+            "Failed to get I2C peripheral '%1%' before init: %2%; trying to initialize it",
+            FORYUN_I2C_PERIPH_NAME, esp_err_to_name(ret)
+        );
+        ret = esp_board_periph_init(FORYUN_I2C_PERIPH_NAME);
+        if (ret == ESP_OK) {
+            ret = esp_board_periph_get_handle(FORYUN_I2C_PERIPH_NAME, reinterpret_cast<void **>(&i2c_bus));
+        }
+    }
+    if ((ret != ESP_OK) || (i2c_bus == nullptr)) {
+        BROOKESIA_LOGE("Failed to get I2C peripheral '%1%': %2%", FORYUN_I2C_PERIPH_NAME, esp_err_to_name(ret));
+        return true;
+    }
+
+    std::vector<uint8_t> found_addrs;
+    for (uint16_t addr = 0x08; addr <= 0x77; ++addr) {
+        ret = i2c_master_probe(i2c_bus, addr, FORYUN_I2C_PROBE_TIMEOUT_MS);
+        if (ret == ESP_OK) {
+            found_addrs.push_back(static_cast<uint8_t>(addr));
+        }
+    }
+
+    std::string found_str;
+    for (const auto addr: found_addrs) {
+        char item[8] = {};
+        std::snprintf(item, sizeof(item), "%s0x%02X", found_str.empty() ? "" : ",", addr);
+        found_str += item;
+    }
+    BROOKESIA_LOGI("I2C scan on %1% found %2% device(s): %3%", FORYUN_I2C_PERIPH_NAME, found_addrs.size(), found_str);
+
+    bool qmi_found = false;
+    for (const uint8_t addr: {static_cast<uint8_t>(0x6A), static_cast<uint8_t>(0x6B)}) {
+        ret = i2c_master_probe(i2c_bus, addr, FORYUN_I2C_PROBE_TIMEOUT_MS);
+        if (ret != ESP_OK) {
+            BROOKESIA_LOGI("QMI8658A candidate address 0x%02X probe: %s", addr, esp_err_to_name(ret));
+            continue;
+        }
+
+        i2c_device_config_t qmi_config = {};
+        qmi_config.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+        qmi_config.device_address = addr;
+        qmi_config.scl_speed_hz = FORYUN_QMI8658_I2C_FREQ_HZ;
+
+        i2c_master_dev_handle_t qmi_handle = nullptr;
+        ret = i2c_master_bus_add_device(i2c_bus, &qmi_config, &qmi_handle);
+        if (ret != ESP_OK) {
+            BROOKESIA_LOGW("Failed to add QMI8658A I2C device at 0x%02X: %s", addr, esp_err_to_name(ret));
+            continue;
+        }
+
+        uint8_t who_am_i = 0;
+        uint8_t revision = 0;
+        const esp_err_t who_ret = qmi8658_read_reg(qmi_handle, QMI8658_REG_WHO_AM_I, who_am_i);
+        const esp_err_t rev_ret = qmi8658_read_reg(qmi_handle, QMI8658_REG_REVISION, revision);
+        BROOKESIA_LOGI(
+            "QMI8658A candidate 0x%02X: WHO_AM_I ret=%s value=0x%02X, REVISION ret=%s value=0x%02X",
+            addr, esp_err_to_name(who_ret), who_am_i, esp_err_to_name(rev_ret), revision
+        );
+        if ((who_ret == ESP_OK) && (who_am_i == QMI8658_WHO_AM_I_VALUE)) {
+            const esp_err_t cfg_ret = qmi8658_configure(qmi_handle);
+            if (cfg_ret != ESP_OK) {
+                BROOKESIA_LOGW("Failed to configure QMI8658A: %s", esp_err_to_name(cfg_ret));
+            } else {
+                float ax = 0, ay = 0, az = 0, gx = 0, gy = 0, gz = 0, tc = 0;
+                const esp_err_t sample_ret = qmi8658_read_sample(qmi_handle, ax, ay, az, gx, gy, gz, tc);
+                if (sample_ret == ESP_OK) {
+                    BROOKESIA_LOGI(
+                        "QMI8658A probe sample: accel_mg=(%.2f, %.2f, %.2f), gyro_dps=(%.2f, %.2f, %.2f), temp_c=%.2f",
+                        ax, ay, az, gx, gy, gz, tc
+                    );
+                } else {
+                    BROOKESIA_LOGW("Failed to read QMI8658A sample: %s", esp_err_to_name(sample_ret));
+                }
+            }
+        }
+        i2c_master_bus_rm_device(qmi_handle);
+        qmi_found = qmi_found || ((who_ret == ESP_OK) && (who_am_i == QMI8658_WHO_AM_I_VALUE));
+    }
+
+    if (!qmi_found) {
+        BROOKESIA_LOGW("QMI8658A was not readable at 0x6A/0x6B; keep LCD/touch test running for inspection");
+    }
+    BROOKESIA_LOGI("\n\n--- Demo: QMI8658A Probe Completed ---\n");
+
     return true;
 }
 
-static bool run_touch_coordinate_logger()
+static esp_err_t qmi8658_read_reg(i2c_master_dev_handle_t handle, uint8_t reg, uint8_t &value)
 {
-    auto [touch_name, touch_iface] = hal::get_first_interface<hal::DisplayTouchIface>();
-    BROOKESIA_CHECK_FALSE_RETURN(touch_iface != nullptr, false, "Display touch interface is not available");
+    return i2c_master_transmit_receive(handle, &reg, sizeof(reg), &value, sizeof(value), 1000);
+}
 
-    const auto &info = touch_iface->get_info();
-    BROOKESIA_LOGI(
-        "\n\n=== Touch Coordinate Logger ===\nTouch interface=%1%, range=%2%x%3%, mode=%4%\n",
-        touch_name, info.x_max, info.y_max, BROOKESIA_DESCRIBE_TO_STR(info.operation_mode)
-    );
+static esp_err_t qmi8658_write_reg(i2c_master_dev_handle_t handle, uint8_t reg, uint8_t value)
+{
+    const uint8_t data[] = {reg, value};
+    return i2c_master_transmit(handle, data, sizeof(data), 1000);
+}
 
-    bool was_pressed = false;
-    int16_t last_x = -1;
-    int16_t last_y = -1;
-    uint32_t sample_index = 0;
+static esp_err_t qmi8658_read_regs(i2c_master_dev_handle_t handle, uint8_t reg, uint8_t *data, size_t data_size)
+{
+    return i2c_master_transmit_receive(handle, &reg, sizeof(reg), data, data_size, 1000);
+}
 
-    auto moved_enough = [](int16_t x, int16_t y, int16_t prev_x, int16_t prev_y) {
-        if ((prev_x < 0) || (prev_y < 0)) {
-            return true;
+static Qmi8658Handle qmi8658_acquire()
+{
+    Qmi8658Handle result{};
+
+    i2c_master_bus_handle_t i2c_bus = nullptr;
+    esp_err_t ret = esp_board_periph_get_handle(FORYUN_I2C_PERIPH_NAME, reinterpret_cast<void **>(&i2c_bus));
+    if (ret != ESP_OK) {
+        ret = esp_board_periph_init(FORYUN_I2C_PERIPH_NAME);
+        if (ret == ESP_OK) {
+            ret = esp_board_periph_get_handle(FORYUN_I2C_PERIPH_NAME, reinterpret_cast<void **>(&i2c_bus));
         }
-        const int dx = (x > prev_x) ? (x - prev_x) : (prev_x - x);
-        const int dy = (y > prev_y) ? (y - prev_y) : (prev_y - y);
-        return (dx >= 3) || (dy >= 3);
-    };
-
-    while (true) {
-        std::vector<hal::DisplayTouchIface::Point> points;
-        if (!touch_iface->read_points(points)) {
-            BROOKESIA_LOGW("Failed to read touch points");
-            boost::this_thread::sleep_for(boost::chrono::milliseconds(200));
-            continue;
-        }
-
-        if (points.empty()) {
-            if (was_pressed) {
-                BROOKESIA_LOGI("Touch released");
-                was_pressed = false;
-                last_x = -1;
-                last_y = -1;
-            }
-            boost::this_thread::sleep_for(boost::chrono::milliseconds(50));
-            continue;
-        }
-
-        const auto &point = points.front();
-        if (!was_pressed || moved_enough(point.x, point.y, last_x, last_y) || ((sample_index % 10) == 0)) {
-            BROOKESIA_LOGI(
-                "Touch sample #%1%: points=%2%, x=%3%, y=%4%, pressure=%5%",
-                sample_index, points.size(), point.x, point.y, point.pressure
-            );
-        }
-
-        was_pressed = true;
-        last_x = point.x;
-        last_y = point.y;
-        ++sample_index;
-        boost::this_thread::sleep_for(boost::chrono::milliseconds(50));
     }
+    if ((ret != ESP_OK) || (i2c_bus == nullptr)) {
+        BROOKESIA_LOGE("Failed to get I2C peripheral '%1%': %2%", FORYUN_I2C_PERIPH_NAME, esp_err_to_name(ret));
+        return result;
+    }
+
+    for (const uint8_t addr: {static_cast<uint8_t>(0x6A), static_cast<uint8_t>(0x6B)}) {
+        ret = i2c_master_probe(i2c_bus, addr, FORYUN_I2C_PROBE_TIMEOUT_MS);
+        if (ret != ESP_OK) {
+            continue;
+        }
+
+        i2c_device_config_t qmi_config = {};
+        qmi_config.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+        qmi_config.device_address = addr;
+        qmi_config.scl_speed_hz = FORYUN_QMI8658_I2C_FREQ_HZ;
+
+        i2c_master_dev_handle_t qmi_handle = nullptr;
+        ret = i2c_master_bus_add_device(i2c_bus, &qmi_config, &qmi_handle);
+        if (ret != ESP_OK) {
+            BROOKESIA_LOGW("Failed to add QMI8658A I2C device at 0x%02X: %s", addr, esp_err_to_name(ret));
+            continue;
+        }
+
+        uint8_t who_am_i = 0;
+        const esp_err_t who_ret = qmi8658_read_reg(qmi_handle, QMI8658_REG_WHO_AM_I, who_am_i);
+        if ((who_ret == ESP_OK) && (who_am_i == QMI8658_WHO_AM_I_VALUE)) {
+            result.i2c_dev = qmi_handle;
+            result.valid = true;
+            return result;
+        }
+        i2c_master_bus_rm_device(qmi_handle);
+    }
+
+    return result;
+}
+
+static esp_err_t qmi8658_configure(i2c_master_dev_handle_t handle)
+{
+    // CTRL1=0x40: ADDR_AI=1 (burst read auto-increment), BE=0 (little-endian read, L first).
+    //   parse_le_i16() reads raw[0]=L, raw[1]=H, so BE must stay 0 for correct accel/gyro/temp.
+    // CTRL2=0x23: aFS=010 -> +-8g (4096 LSB/g, matches ACCEL_8G_LSB_DIV), aODR=0011 -> 1000Hz.
+    // CTRL3=0x53: gFS=101 -> +-512dps (64 LSB/dps, matches GYRO_512DPS_LSB_DIV), gODR=0011 -> ~896.8Hz (6DOF).
+    esp_err_t ret = qmi8658_write_reg(handle, QMI8658_REG_CTRL1, 0x40);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = qmi8658_write_reg(handle, QMI8658_REG_CTRL2, 0x23);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = qmi8658_write_reg(handle, QMI8658_REG_CTRL3, 0x53);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = qmi8658_write_reg(handle, QMI8658_REG_CTRL7, 0x03);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+
+    boost::this_thread::sleep_for(boost::chrono::milliseconds(50));
+    return ESP_OK;
+}
+
+static esp_err_t qmi8658_read_sample(
+    i2c_master_dev_handle_t handle, float &accel_x_mg, float &accel_y_mg, float &accel_z_mg,
+    float &gyro_x_dps, float &gyro_y_dps, float &gyro_z_dps, float &temp_c
+)
+{
+    uint8_t temp_raw[2] = {};
+    uint8_t motion_raw[12] = {};
+    esp_err_t ret = qmi8658_read_regs(handle, QMI8658_REG_TEMP_L, temp_raw, sizeof(temp_raw));
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = qmi8658_read_regs(handle, QMI8658_REG_AX_L, motion_raw, sizeof(motion_raw));
+    if (ret != ESP_OK) {
+        return ret;
+    }
+
+    temp_c = static_cast<float>(qmi8658_parse_le_i16(temp_raw)) / QMI8658_TEMP_LSB_DIV;
+    accel_x_mg = static_cast<float>(qmi8658_parse_le_i16(&motion_raw[0])) * 1000.0f / QMI8658_ACCEL_8G_LSB_DIV;
+    accel_y_mg = static_cast<float>(qmi8658_parse_le_i16(&motion_raw[2])) * 1000.0f / QMI8658_ACCEL_8G_LSB_DIV;
+    accel_z_mg = static_cast<float>(qmi8658_parse_le_i16(&motion_raw[4])) * 1000.0f / QMI8658_ACCEL_8G_LSB_DIV;
+    gyro_x_dps = static_cast<float>(qmi8658_parse_le_i16(&motion_raw[6])) / QMI8658_GYRO_512DPS_LSB_DIV;
+    gyro_y_dps = static_cast<float>(qmi8658_parse_le_i16(&motion_raw[8])) / QMI8658_GYRO_512DPS_LSB_DIV;
+    gyro_z_dps = static_cast<float>(qmi8658_parse_le_i16(&motion_raw[10])) / QMI8658_GYRO_512DPS_LSB_DIV;
+
+    return ESP_OK;
+}
+
+static int16_t qmi8658_parse_le_i16(const uint8_t *data)
+{
+    return static_cast<int16_t>((static_cast<uint16_t>(data[1]) << 8) | data[0]);
+}
+
+// ---- minimal 5x7 bitmap font (public domain, column-major) ----
+// kFont5x7[c - 0x20][col] : 5 columns per glyph, bit0 = top pixel of a 7-row column.
+// Covers ASCII 0x20..0x7F. Glyphs outside the table render as a space-like blank.
+static constexpr uint8_t kFont5x7Width = 5;
+static constexpr uint8_t kFont5x7Height = 7;
+static constexpr uint8_t kFont5x7First = 0x20;
+static constexpr uint8_t kFont5x7Last = 0x7F;
+static const uint8_t kFont5x7[][5] = {
+    {0x00, 0x00, 0x00, 0x00, 0x00}, // ' '
+    {0x00, 0x00, 0x5F, 0x00, 0x00}, // '!'
+    {0x00, 0x07, 0x00, 0x07, 0x00}, // '"'
+    {0x14, 0x7F, 0x14, 0x7F, 0x14}, // '#'
+    {0x24, 0x2A, 0x7F, 0x2A, 0x12}, // '$'
+    {0x23, 0x13, 0x08, 0x64, 0x62}, // '%'
+    {0x36, 0x49, 0x55, 0x22, 0x50}, // '&'
+    {0x00, 0x05, 0x03, 0x00, 0x00}, // '''
+    {0x00, 0x1C, 0x22, 0x41, 0x00}, // '('
+    {0x00, 0x41, 0x22, 0x1C, 0x00}, // ')'
+    {0x08, 0x2A, 0x1C, 0x2A, 0x08}, // '*'
+    {0x08, 0x08, 0x3E, 0x08, 0x08}, // '+'
+    {0x00, 0x50, 0x30, 0x00, 0x00}, // ','
+    {0x08, 0x08, 0x08, 0x08, 0x08}, // '-'
+    {0x00, 0x60, 0x60, 0x00, 0x00}, // '.'
+    {0x20, 0x10, 0x08, 0x04, 0x02}, // '/'
+    {0x3E, 0x51, 0x49, 0x45, 0x3E}, // '0'
+    {0x00, 0x42, 0x7F, 0x40, 0x00}, // '1'
+    {0x42, 0x61, 0x51, 0x49, 0x46}, // '2'
+    {0x21, 0x41, 0x45, 0x4B, 0x31}, // '3'
+    {0x18, 0x14, 0x12, 0x7F, 0x10}, // '4'
+    {0x27, 0x45, 0x45, 0x45, 0x39}, // '5'
+    {0x3C, 0x4A, 0x49, 0x49, 0x30}, // '6'
+    {0x01, 0x71, 0x09, 0x05, 0x03}, // '7'
+    {0x36, 0x49, 0x49, 0x49, 0x36}, // '8'
+    {0x06, 0x49, 0x49, 0x29, 0x1E}, // '9'
+    {0x00, 0x36, 0x36, 0x00, 0x00}, // ':'
+    {0x00, 0x56, 0x36, 0x00, 0x00}, // ';'
+    {0x00, 0x08, 0x14, 0x22, 0x41}, // '<'
+    {0x14, 0x14, 0x14, 0x14, 0x14}, // '='
+    {0x41, 0x22, 0x14, 0x08, 0x00}, // '>'
+    {0x02, 0x01, 0x51, 0x09, 0x06}, // '?'
+    {0x32, 0x49, 0x79, 0x41, 0x3E}, // '@'
+    {0x7E, 0x11, 0x11, 0x11, 0x7E}, // 'A'
+    {0x7F, 0x49, 0x49, 0x49, 0x36}, // 'B'
+    {0x3E, 0x41, 0x41, 0x41, 0x22}, // 'C'
+    {0x7F, 0x41, 0x41, 0x22, 0x1C}, // 'D'
+    {0x7F, 0x49, 0x49, 0x49, 0x41}, // 'E'
+    {0x7F, 0x09, 0x09, 0x01, 0x01}, // 'F'
+    {0x3E, 0x41, 0x41, 0x51, 0x32}, // 'G'
+    {0x7F, 0x08, 0x08, 0x08, 0x7F}, // 'H'
+    {0x00, 0x41, 0x7F, 0x41, 0x00}, // 'I'
+    {0x20, 0x40, 0x41, 0x3F, 0x01}, // 'J'
+    {0x7F, 0x08, 0x14, 0x22, 0x41}, // 'K'
+    {0x7F, 0x40, 0x40, 0x40, 0x40}, // 'L'
+    {0x7F, 0x02, 0x04, 0x02, 0x7F}, // 'M'
+    {0x7F, 0x04, 0x08, 0x10, 0x7F}, // 'N'
+    {0x3E, 0x41, 0x41, 0x41, 0x3E}, // 'O'
+    {0x7F, 0x09, 0x09, 0x09, 0x06}, // 'P'
+    {0x3E, 0x41, 0x51, 0x21, 0x5E}, // 'Q'
+    {0x7F, 0x09, 0x19, 0x29, 0x46}, // 'R'
+    {0x46, 0x49, 0x49, 0x49, 0x31}, // 'S'
+    {0x01, 0x01, 0x7F, 0x01, 0x01}, // 'T'
+    {0x3F, 0x40, 0x40, 0x40, 0x3F}, // 'U'
+    {0x1F, 0x20, 0x40, 0x20, 0x1F}, // 'V'
+    {0x7F, 0x20, 0x18, 0x20, 0x7F}, // 'W'
+    {0x63, 0x14, 0x08, 0x14, 0x63}, // 'X'
+    {0x03, 0x04, 0x78, 0x04, 0x03}, // 'Y'
+    {0x61, 0x51, 0x49, 0x45, 0x43}, // 'Z'
+    {0x00, 0x00, 0x7F, 0x41, 0x41}, // '['
+    {0x02, 0x04, 0x08, 0x10, 0x20}, // '\'
+    {0x41, 0x41, 0x7F, 0x00, 0x00}, // ']'
+    {0x04, 0x02, 0x01, 0x02, 0x04}, // '^'
+    {0x40, 0x40, 0x40, 0x40, 0x40}, // '_'
+    {0x00, 0x01, 0x02, 0x04, 0x00}, // '`'
+    {0x20, 0x54, 0x54, 0x54, 0x78}, // 'a'
+    {0x7F, 0x48, 0x44, 0x44, 0x38}, // 'b'
+    {0x38, 0x44, 0x44, 0x44, 0x20}, // 'c'
+    {0x38, 0x44, 0x44, 0x48, 0x7F}, // 'd'
+    {0x38, 0x54, 0x54, 0x54, 0x18}, // 'e'
+    {0x08, 0x7E, 0x09, 0x01, 0x02}, // 'f'
+    {0x08, 0x14, 0x54, 0x54, 0x3C}, // 'g'
+    {0x7F, 0x08, 0x04, 0x04, 0x78}, // 'h'
+    {0x00, 0x44, 0x7D, 0x40, 0x00}, // 'i'
+    {0x20, 0x40, 0x44, 0x3D, 0x00}, // 'j'
+    {0x00, 0x7F, 0x10, 0x28, 0x44}, // 'k'
+    {0x00, 0x41, 0x7F, 0x40, 0x00}, // 'l'
+    {0x7C, 0x04, 0x18, 0x04, 0x78}, // 'm'
+    {0x7C, 0x08, 0x04, 0x04, 0x78}, // 'n'
+    {0x38, 0x44, 0x44, 0x44, 0x38}, // 'o'
+    {0x7C, 0x14, 0x14, 0x14, 0x08}, // 'p'
+    {0x08, 0x14, 0x14, 0x18, 0x7C}, // 'q'
+    {0x7C, 0x08, 0x04, 0x04, 0x08}, // 'r'
+    {0x48, 0x54, 0x54, 0x54, 0x20}, // 's'
+    {0x04, 0x3F, 0x44, 0x40, 0x20}, // 't'
+    {0x3C, 0x40, 0x40, 0x20, 0x7C}, // 'u'
+    {0x1C, 0x20, 0x40, 0x20, 0x1C}, // 'v'
+    {0x3C, 0x40, 0x30, 0x40, 0x3C}, // 'w'
+    {0x44, 0x28, 0x10, 0x28, 0x44}, // 'x'
+    {0x0C, 0x50, 0x50, 0x50, 0x3C}, // 'y'
+    {0x44, 0x64, 0x54, 0x4C, 0x44}, // 'z'
+    {0x00, 0x08, 0x36, 0x41, 0x00}, // '{'
+    {0x00, 0x00, 0x7F, 0x00, 0x00}, // '|'
+    {0x00, 0x41, 0x36, 0x08, 0x00}, // '}'
+    {0x02, 0x01, 0x02, 0x04, 0x02}, // '~'
+};
+
+static inline void put_pixel_be(uint8_t *p, uint16_t rgb565)
+{
+    // Panel expects big-endian RGB565 (high byte first), matching fill_display_panel_rect_solid_color.
+    p[0] = static_cast<uint8_t>((rgb565 >> 8) & 0xFF);
+    p[1] = static_cast<uint8_t>(rgb565 & 0xFF);
+}
+
+// Draw `text` at (x, y) with each glyph scaled by `scale` (pixel replication). The glyph block
+// is pre-filled with `bg` so re-drawing a line self-erases the previous value (no flicker).
+// Returns false if the panel is unavailable.
+static bool draw_text(
+    hal::DisplayPanelIface *panel, uint32_t x, uint32_t y, std::string_view text, uint8_t scale,
+    uint16_t fg_rgb565, uint16_t bg_rgb565
+)
+{
+    BROOKESIA_CHECK_FALSE_RETURN(panel != nullptr, false, "Display panel interface is not available");
+    if (scale == 0) {
+        scale = 1;
+    }
+    const uint32_t char_w = kFont5x7Width * scale;
+    const uint32_t char_h = kFont5x7Height * scale;
+    const uint32_t gap = scale;
+    const uint32_t total_w = text.empty() ? 0 : (text.size() * char_w + (text.size() - 1) * gap);
+    if (total_w == 0) {
+        return true;
+    }
+
+    std::vector<uint8_t> buf(total_w * char_h * 2);
+    for (uint32_t py = 0; py < char_h; ++py) {
+        for (uint32_t px = 0; px < total_w; ++px) {
+            put_pixel_be(&buf[(py * total_w + px) * 2], bg_rgb565);
+        }
+    }
+
+    for (size_t i = 0; i < text.size(); ++i) {
+        const uint8_t ch = static_cast<uint8_t>(text[i]);
+        const uint8_t *glyph = nullptr;
+        if (ch >= kFont5x7First && ch <= kFont5x7Last) {
+            glyph = kFont5x7[ch - kFont5x7First];
+        } else {
+            glyph = kFont5x7[0]; // blank for unsupported chars
+        }
+        const uint32_t glyph_x = i * (char_w + gap);
+        for (uint8_t col = 0; col < kFont5x7Width; ++col) {
+            const uint8_t bits = glyph[col];
+            for (uint8_t row = 0; row < kFont5x7Height; ++row) {
+                if (bits & (1u << row)) {
+                    const uint32_t bx = glyph_x + col * scale;
+                    const uint32_t by = row * scale;
+                    for (uint32_t sy = 0; sy < scale; ++sy) {
+                        for (uint32_t sx = 0; sx < scale; ++sx) {
+                            put_pixel_be(&buf[((by + sy) * total_w + (bx + sx)) * 2], fg_rgb565);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return panel->draw_bitmap(x, y, x + total_w, y + char_h, buf.data());
+}
+
+// Horizontally center `text` within a panel of `panel_w` pixels, at row top `y`. Needed for the
+// round display so wide/top/bottom rows are not clipped by the circular bezel.
+static bool draw_text_centered(
+    hal::DisplayPanelIface *panel, uint32_t panel_w, uint32_t y, std::string_view text, uint8_t scale,
+    uint16_t fg_rgb565, uint16_t bg_rgb565
+)
+{
+    const uint8_t eff_scale = (scale == 0) ? 1 : scale;
+    const uint32_t char_w = kFont5x7Width * eff_scale;
+    const uint32_t gap = eff_scale;
+    const uint32_t total_w = text.empty() ? 0 : (text.size() * char_w + (text.size() - 1) * gap);
+    const uint32_t x = total_w >= panel_w ? 0 : ((panel_w - total_w) / 2);
+    return draw_text(panel, x, y, text, eff_scale, fg_rgb565, bg_rgb565);
 }
 
 static bool fill_display_panel_rect_solid_color(
