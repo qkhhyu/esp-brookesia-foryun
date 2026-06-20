@@ -329,8 +329,8 @@ static bool fill_display_panel_color_bars()
     return true;
 }
 
-// ---- Live IMU + touch dashboard ----
-// Top half: QMI8658A accel/gyro/temp. Bottom half: last touch x/y/pressure + state.
+// ---- Live bring-up dashboard ----
+// Top half: QMI8658A accel/gyro/temp. Bottom half: battery, touch state, and mic level.
 // The visible area is a circle inscribed in the 360x360 framebuffer. Titles and touch rows
 // are centered; frequently changing IMU rows use a fixed safe x position to avoid flicker.
 namespace {
@@ -359,24 +359,29 @@ constexpr uint32_t IMU_ROW_DY = 22;
 constexpr uint8_t IMU_TITLE_SCALE = 3;
 constexpr uint8_t IMU_ROW_SCALE = 2;
 
-constexpr uint32_t TOUCH_TITLE_Y = 178;
+constexpr uint32_t BATTERY_ROW_Y = 178;
 constexpr uint32_t TOUCH_VAL_Y_BASE = 210;
 constexpr uint32_t TOUCH_VAL_DY = 28;
 constexpr uint32_t TOUCH_STATE_Y = 296;
 constexpr uint32_t MIC_BAR_Y = 322;
-constexpr uint8_t TOUCH_TITLE_SCALE = 3;
+constexpr uint8_t BATTERY_ROW_SCALE = 2;
 constexpr uint8_t TOUCH_VAL_SCALE = 3;
 constexpr uint8_t TOUCH_STATE_SCALE = 2;
 constexpr uint8_t MIC_BAR_SCALE = 2;
 } // namespace
 
-static void draw_dashboard_static_labels(hal::DisplayPanelIface *panel, bool imu_ok, bool recorder_ok)
+static void draw_dashboard_static_labels(
+    hal::DisplayPanelIface *panel, bool imu_ok, bool recorder_ok, bool battery_ok
+)
 {
     draw_text_centered(panel, DASH_PANEL_W, IMU_TITLE_Y, "IMU", IMU_TITLE_SCALE, DASH_COLOR_TITLE, DASH_COLOR_BG);
     if (!imu_ok) {
         draw_text_centered(panel, DASH_PANEL_W, IMU_NOIMU_Y, "NO IMU", IMU_ROW_SCALE, DASH_COLOR_DIM, DASH_COLOR_BG);
     }
-    draw_text_centered(panel, DASH_PANEL_W, TOUCH_TITLE_Y, "TOUCH", TOUCH_TITLE_SCALE, DASH_COLOR_TITLE, DASH_COLOR_BG);
+    draw_text_centered(
+        panel, DASH_PANEL_W, BATTERY_ROW_Y, battery_ok ? "BAT: READING" : "NO BATTERY",
+        BATTERY_ROW_SCALE, battery_ok ? DASH_COLOR_TITLE : DASH_COLOR_DIM, DASH_COLOR_BG
+    );
     draw_text_centered(panel, DASH_PANEL_W, TOUCH_STATE_Y, "NO TOUCH", TOUCH_STATE_SCALE, DASH_COLOR_DIM, DASH_COLOR_BG);
     draw_text_centered(
         panel, DASH_PANEL_W, MIC_BAR_Y, recorder_ok ? "MIC" : "NO MIC", MIC_BAR_SCALE,
@@ -427,6 +432,7 @@ static bool run_imu_touch_dashboard()
     BROOKESIA_CHECK_FALSE_RETURN(panel_iface != nullptr, false, "Display panel interface is not available");
 
     auto [touch_name, touch_iface] = hal::get_first_interface<hal::DisplayTouchIface>();
+    auto [battery_name, battery_iface] = hal::get_first_interface<hal::PowerBatteryIface>();
 
     Qmi8658Handle qmi = qmi8658_acquire();
     bool imu_ok = false;
@@ -442,6 +448,9 @@ static bool run_imu_touch_dashboard()
     }
     if (!touch_iface) {
         BROOKESIA_LOGW("Dashboard: touch interface not available; touch area stays NO TOUCH");
+    }
+    if (!battery_iface) {
+        BROOKESIA_LOGW("Dashboard: battery interface not available; battery area stays NO BATTERY");
     }
 
     // Audio player: open once, reused for touch-triggered playback of /littlefs/audio.pcm.
@@ -492,13 +501,38 @@ static bool run_imu_touch_dashboard()
 
     // Clear screen and draw static labels once.
     fill_display_panel_rect_solid_color(0, 0, 360, 360, DASH_COLOR_BG, "dashboard background");
-    draw_dashboard_static_labels(panel_iface.get(), imu_ok, recorder_ok);
+    draw_dashboard_static_labels(panel_iface.get(), imu_ok, recorder_ok, battery_iface != nullptr);
 
     std::string last_ax, last_ay, last_az, last_gx, last_gy, last_gz_temp;
+    std::string last_battery = battery_iface ? "BAT: READING" : "NO BATTERY";
     std::string last_tx, last_ty, last_tp, last_tstate = "NO TOUCH";
     bool was_pressed = false;
+    uint32_t dashboard_iteration = 0;
 
     while (true) {
+        if ((battery_iface != nullptr) && ((dashboard_iteration % 30) == 0)) {
+            hal::PowerBatteryIface::State battery_state{};
+            if (battery_iface->get_state(battery_state)) {
+                char line[32] = {};
+                if (battery_state.voltage_mv && battery_state.percentage) {
+                    std::snprintf(
+                        line, sizeof(line), "BAT:%lumV %u%%",
+                        static_cast<unsigned long>(*battery_state.voltage_mv),
+                        static_cast<unsigned>(*battery_state.percentage)
+                    );
+                } else {
+                    std::snprintf(line, sizeof(line), "BAT: NO DATA");
+                }
+                draw_text_centered_if_changed(
+                    panel_iface.get(), last_battery, line, BATTERY_ROW_Y, BATTERY_ROW_SCALE,
+                    DASH_COLOR_TITLE, DASH_COLOR_BG
+                );
+                BROOKESIA_LOGI("Battery state: %1%", battery_state);
+            } else {
+                BROOKESIA_LOGW("Dashboard: failed to read battery state");
+            }
+        }
+
         if (imu_ok) {
             float ax = 0, ay = 0, az = 0, gx = 0, gy = 0, gz = 0, tc = 0;
             if (qmi8658_read_sample(qmi.i2c_dev, ax, ay, az, gx, gy, gz, tc) == ESP_OK) {
@@ -630,6 +664,7 @@ static bool run_imu_touch_dashboard()
         }
 
         boost::this_thread::sleep_for(boost::chrono::milliseconds(150));
+        ++dashboard_iteration;
     }
 }
 

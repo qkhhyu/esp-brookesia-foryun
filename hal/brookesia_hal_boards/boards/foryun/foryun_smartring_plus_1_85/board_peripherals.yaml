@@ -10,6 +10,18 @@ peripherals:
         sda: 8
         scl: 9
 
+  # Battery voltage: BAT+ -> 10k -> GPIO1/ADC1_CH0 -> 10k -> GND.
+  - name: adc_battery_voltage
+    type: adc
+    role: oneshot
+    config:
+      unit_id: ADC_UNIT_1
+      atten: ADC_ATTEN_DB_12
+      bit_width: ADC_BITWIDTH_DEFAULT
+      channel_id: 0
+      clk_src: ADC_RTC_CLK_SRC_DEFAULT
+      ulp_mode: ADC_ULP_MODE_DISABLE
+
   # I2S for ES8311 playback and capture on the same bus, full-duplex.
   # Pins from schematic schema A: I2S_WS=GPIO17, I2S_DI=GPIO18, I2S_MCLK=GPIO48,
   # I2S_BCK=GPIO21, I2S_DO=GPIO16.
@@ -48,6 +60,17 @@ peripherals:
       mode: GPIO_MODE_OUTPUT
       pull_up: true
       default_level: 1
+
+  # Active-high software key press. Hold high for about 3 seconds to request power-off.
+  # Keep low by default; this drives Q4, which pulls the EC190707 KEY input low.
+  - name: gpio_power_off
+    type: gpio
+    role: io
+    config:
+      pin: 47
+      mode: GPIO_MODE_OUTPUT
+      pull_down: true
+      default_level: 0
 
   # LCD SPI Configuration for ST77916 QSPI.
   - name: spi_display
