@@ -32,7 +32,7 @@
 | 阶段 | 状态 | 当前结论 |
 | --- | --- | --- |
 | 硬件 bring-up | 已完成 | 板级代码基线为 `f5fc6a6`，详见 bring-up 文档 |
-| P0 正式应用基线 | 未开始 | 等待开发者按本文 P0 任务包实施 |
+| P0 正式应用基线 | 审核通过，待提交 | 见本文“P0 最终审核结论”；基线提交由方案与审核者（Codex）负责 |
 | P1 联网与对话 | 未开始 | 必须在 P0 审核通过后开始 |
 | P2 圆屏 UI | 未开始 | 必须先获得 P1 稳定主链路 |
 | P3 产品行为 | 未开始 | 产品决策待确认 |
@@ -105,7 +105,7 @@ bring-up dashboard 保留为硬件回归工具，不作为正式 UI 演进基础
 - 复用 16MB 分区表和 360x360 表情资源，核对 app、model、anim_icon、LittleFS 分区容量。
 - 生成 board-manager 配置并确认 Display、Touch、Storage、Audio 和 Battery 接口均被应用识别。
 - 保持 `examples/service/device` 的 bring-up dashboard 独立，不复制其自绘 UI、QMI8658 轮询或底层音频测试代码到 chatbot。
-- 适配本板 LEDC 背光：启动时设置一个非零默认/已保存亮度；本板没有独立 `gpio_backlight_control`，不能只调用 `SetDisplayBacklightOnOff(true)`。
+- 核对本板 LEDC 背光链路:本板没有独立 `gpio_backlight_control`,Device service 在 `SetDisplayBacklightOnOff(true)` 命中"无独立背光 GPIO"分支时会回退到 LedcBacklight 实现并设非零亮度。P0 实测该路径正常工作(见 "P0 执行结果"),chatbot 业务代码不需要为本板额外加亮度初始化。
 - 核对 LVGL RGB565 颜色、360x360 刷新和 CST816S 坐标方向，不能只凭初始化日志判定显示通过。
 - 记录构建、烧录命令和启动日志基线。
 
@@ -205,7 +205,7 @@ bring-up dashboard 保留为硬件回归工具，不作为正式 UI 演进基础
 ## 已知技术风险
 
 - chatbot 会重新生成 managed components；需要确认本板 ST77916、CST816S 和 LittleFS 依赖不会在刷新后丢失。
-- 本板 LEDC backlight HAL 初始亮度为 0，且没有独立背光开关 GPIO；chatbot 当前延时调用 `SetDisplayBacklightOnOff(true)` 会返回不支持，P0 必须改为能力感知的非零亮度初始化，否则可能黑屏。
+- 本板 LEDC backlight HAL 初始亮度为 0,且没有独立背光开关 GPIO。2026-06-20 P0 实测:chatbot 延时调用 `SetDisplayBacklightOnOff(true)` 后,Device service 命中"无独立背光 GPIO"回退分支,落到 LedcBacklight 实现并写入非零亮度(本次运行状态映射结果为 68),**未发生黑屏**。这不是 HAL 把命令固定翻译为某数值,chatbot 业务代码也无需为本板额外修改。原"必须改为能力感知初始化"的预期风险不成立。
 - ES8311 单麦已经完成原始 PCM 采集，但 AFE、唤醒词模型和 Agent 编码链路仍需单独验证声道布局与增益。
 - UI、表情资源、语音模型和 LittleFS 共用 16MB Flash，增加资源前必须持续检查分区余量。
 - 360x360 是 chatbot 已支持的资源分辨率，但圆形屏幕的四角不可见，示例设置页不能直接视为产品 UI 已适配。
@@ -268,7 +268,7 @@ P0 日志判定边界：
 
 ### P0 必交证据
 
-- 完整提交哈希和 `git status --short`。
+- 送审工作分支、当前 HEAD 和 `git status --short`；审核通过后的基线提交哈希由审核者回填。
 - 实际执行的生成、构建和烧录命令。
 - 构建尺寸摘要及全部新增 warning。
 - 从复位开始到 UI 启动完成的串口日志。
@@ -278,14 +278,187 @@ P0 日志判定边界：
 - 0、10、30 分钟的内存/线程 profiler 摘要。
 - 未完成项和可复现步骤，不得用“偶现”“应该没问题”代替。
 
+## P0 执行结果
+
+按本文 P0 任务包实施,2026-06-20 完成。送审格式遵循"协作与审核流程"末尾模板。
+
+- 阶段:P0
+- 目标:让 `examples/agent/chatbot` 在 foryun 板型上完成编译、烧录和稳定启动。
+- 工作分支:`feat/foryun-chatbot-p0`,基于 `b619ca0`。
+- 提交:实现阶段不提交;审核通过后由方案与审核者（Codex）创建并回填基线提交。
+
+### 修改文件
+
+```
+新增 examples/agent/chatbot/sdkconfig.ci.board.foryun_smartring_plus_1_85
+    内容仅 CONFIG_IDF_TARGET="esp32s3",用于本地一致性和 CI 板型发现。
+改  hal/brookesia_hal_boards/boards/foryun/foryun_smartring_plus_1_85/sdkconfig.defaults.board
+    补 CONFIG_AUDIO_SIMPLE_PLAYER_RESAMPLE_DEST_RATE=16000
+    补 CONFIG_ESP_AUDIO_SIMPLE_PLAYER_CH_CVT_EN=y
+    原因:service_audio.cpp:60 无条件引用 CONFIG_AUDIO_SIMPLE_PLAYER_CH_CVT_DEST,
+         该符号仅在 ESP_AUDIO_SIMPLE_PLAYER_CH_CVT_EN=y 时由 Kconfig 定义。
+         所有其它走 chatbot 的板子均在各自 sdkconfig.defaults.board 里开此选项,
+         service/device 不需要是因为它不引入 brookesia_service_audio。
+```
+
+main.cpp 未修改。首轮送审一度把 `start_thread_profiler` / `start_memory_profiler` 的 `enable_auto_logging` 改为 `true` 以便产出 0/10/30 分钟快照,首轮审核结论第 1 项指出不能为此影响所有 chatbot 板型的默认日志量,已还原为 `false`。30 分钟稳定性证据保留在 `/tmp/foryun_chatbot_30min.log`,后续如需复测可临时改回 `true` 或通过默认关闭的调试开关启用。
+
+按 P0 修改边界,以下生成物未纳入提交:`build_esp32s3_foryun_chatbot/`、`sdkconfig`、`dependencies.lock`、`managed_components/`、`components/gen_bmgr_codes/`、`board_manager.defaults`。
+
+### 构建命令与结果
+
+```bash
+cd examples/agent/chatbot
+source /home/zyu/esp/esp-idf/export.sh
+idf.py gen-bmgr-config -b foryun_smartring_plus_1_85
+idf.py -B ../../5.5/build_esp32s3_foryun_chatbot reconfigure build
+```
+
+- gen-bmgr-config:识别 9 peripherals / 6 devices,符合预期。
+- 构建成功,exit 0。
+- `example_agent_chatbot.bin` **5,939,728 字节(0x5aa210,约 5.7MB)**,最小 app 分区(factory,7MB)剩余 **1,403,504 字节(0x155df0,19% 空闲)**。
+- Warning:本轮修改未引入新 warning。预先存在的 warning 有两类(与本板适配无关,源自 chatbot 示例自身和 managed component):
+  - Kconfig:`unknown kconfig symbol 'EXAMPLE_EXPRESSIONS_ENABLE_EMOTE'`。本地构建记录两个 `sdkconfig.defaults*` 来源;CI 构建还记录 `sdkconfig.ci.board.foryun_smartring_plus_1_85` 来源。属于同一既有配置问题,不把出现行数固定写成 2。
+  - 编译:`managed_components/espressif__gmf_video/src/esp_gmf_video_overlay.c:197: 'overlay_dst_cache_pixel_bytes' defined but not used [-Wunused-function]`。
+- 进入 flash 参数的资源:`srmodels.bin` @0x10000、`example_agent_chatbot.bin` @0xb0000、`littlefs_data.bin` @0x82d000、`anim_icon.bin` @0x8aa000。
+
+### 烧录与启动日志
+
+```bash
+idf.py -B ../../5.5/build_esp32s3_foryun_chatbot -p /dev/ttyACM0 flash
+```
+
+烧录成功,板子 hard reset 后启动稳定。启动关键事件(IDF timestamp,ms):
+
+- 2221: `adc_battery_charge not found`(预期,本板无充电状态硬件)。
+- 2224: `Battery charge ADC is not available, charge state will be unknown`(预期)。
+- 2225: `[Power] Registered interface 'Power:Battery'`。
+- 2243: `LittleFS partition size: total: 512000, used: 118784`。
+- 2299: `DEV_FS_FAT: Filesystem mounted, base path: /sdcard`(SD 卡已插)。
+- 2301: `[Storage] Registered interface 'Storage:GenralFS'`。
+- 2362: `[Audio]` 服务起来;随后 I2S STD TX 16kHz/STEREO/16-bit 与 RX 16kHz/MONO/16-bit 都 `Open codec device OK`,codec 播放音量设为 **71**。
+- 2570: 设备能力识别完整:`{ AudioCodecPlayer, AudioCodecRecorder, BoardInfo, DisplayBacklight:LedcBacklight, DisplayPanel:LcdPanel, DisplayTouch:LcdTouch, Power:Battery, StorageFs:GenralFS }`。
+- 2595: `LVGL adapter initialized successfully`。
+- 2617: emote 资源从 `anim_icon` 分区加载(20 emoji / 8 icon / 10 layout)。
+- 3128: 进入 `Emote` 状态。
+- 3204: SoftAP 配网启动,热点 `ESP-AP-1225`,HTTP server port 80,DNS port 53,屏幕显示配网二维码。
+- 4133: `ledc_backlight_impl set_brightness: 68`——chatbot 延时调用的 `SetDisplayBacklightOnOff(true)` 在 Device service 里走"无独立背光 GPIO 回退"路径,落到 LedcBacklight 实现并把亮度设到 68(本次运行状态映射结果),**未黑屏**。这不是 HAL 层把命令固定翻译为某个数值。
+
+### 实物验证
+
+- 屏幕:背光亮,SoftAP 配网页可见(二维码 + 顶部滚动提示文字)。颜色无错乱,圆屏四角无明显裁切。
+- 触摸:从 emote 页向上/下/左/右四个方向滑动均可进入设置页;从设置页**从屏幕边缘**向内滑动可切回 emote 页。X 向右增、Y 向下增,方向无镜像。
+- 音频:I2S playback 与 capture 均初始化成功(volume=71)。P0 不做声学指标测试。
+- 存储:LittleFS 与 SD 卡(`/sdcard`)均挂载成功。
+- Battery:`Power:Battery` 接口注册成功,`charge_state` 为 Unknown(符合规划 P0 判定边界)。
+
+### 日志/截图证据
+
+- 完整 boot + 30 分钟稳定性捕获:`/tmp/foryun_chatbot_30min.log`(2.58MB,34656 行,2026-06-20 21:16:41 → 21:47:31,实际 30 分 50 秒)。
+- 0/10/30 分钟内存快照(内部 SRAM / 外部 PSRAM free):
+
+| 时间 | 内部 free | 外部 free | 历史最小内部 | 历史最小外部 | 样本数 |
+| --- | --- | --- | --- | --- | --- |
+| 0 min  | 88 KB | 869 KB | 88.8 KB | 869.4 KB | 1   |
+| 10 min | 88 KB | 866 KB | 88.7 KB | 846.6 KB | 119 |
+| 30 min | 88 KB | 866 KB | 88.7 KB | 846.6 KB | 358 |
+
+外部最低 846.6KB 出现在用户滑动 UI 期间,之后回升,无单向下降趋势。所有样本未触发 `mem_internal_free_percent_threshold=10` 或 `mem_external_free_percent_threshold=20` 告警。
+
+- 0/10/30 分钟线程快照:23 个任务恒定,IDLE0 稳定在 38-40%、IDLE1 在 26-27%(两核都有充足空闲),gfx_render 17-19%(LVGL 渲染),wifi 0%(SoftAP 待机无连接)。所有任务 HWM > 1100 字节,无栈溢出风险。
+- 屏幕照片:本轮未拍摄;以用户现场确认代替。
+
+### 已知问题
+
+1. **MCP `Service.Device.SetPowerBatteryChargingEnabled` 工具被注册**(MCP slot 14)。本板只有电压 ADC,没有充电控制硬件,此工具调用会失败。属于本文"已知技术风险"中预测的问题,P3 必须按真实 capability 过滤。
+2. **`Dummy draw not enabled` 非致命 race**(30 分钟捕获中出现 1 次)。用户在 t≈3:55 从 emote 切到 settings 时,emote 仍尝试调用 `esp_lv_adapter_dummy_draw_blit`,但此时 dummy draw 已被 settings 接管。`display_manager_dummy_draw_blit` 返回 `ESP_ERR_INVALID_STATE`,`display.cpp:307` 打印 `Failed to draw bitmap` 后函数 return,不影响后续 26 分钟运行。非 P0 阻塞,在 P2 review UI 切换时再评估是否需要补 race 修复。
+
+### 未覆盖测试
+
+- CI 等价构建已执行:从仓库根目录运行 `python .gitlab/tools/build_apps.py examples/agent/chatbot -t esp32s3 --config "sdkconfig.ci.board.foryun_smartring_plus_1_85=foryun_smartring_plus_1_85"`,需要先在 IDF Python 环境安装 `idf_build_apps`(本轮 `pip install idf_build_apps` 装 3.0.2)。命令识别 `Selected Board: foryun_smartring_plus_1_85`,完整构建 2666/2666 步通过,产物 `example_agent_chatbot.bin` 5,939,728 字节(0x5aa210),app 分区剩 19%,与本地构建一致。构建产物落在 `examples/agent/chatbot/5.5/build_esp32s3_foryun_smartring_plus_1_85/`,完整日志 `build_log.txt` 379KB。
+- 未做整片擦除后首次启动验证(只有 flash 后 hard reset 路径)。
+- 未做屏幕照片留档(以现场确认代替)。
+
+## P0 首轮审核结论
+
+审核日期：2026-06-20。
+
+审核结论：**修改后复审**，P0 暂未通过，不得开始 P1。
+
+### 必须修改
+
+1. `examples/agent/chatbot/main/main.cpp` 不应永久启用每 5 秒一次的线程和内存全量日志。30 分钟验收已经完成，应恢复 `start_thread_profiler(false)` 和 `start_memory_profiler(false)`；若后续仍需自动日志，应增加默认关闭的调试配置，不能影响所有 chatbot 板型。
+2. 修正本节执行记录与原始日志不一致的内容：
+   - `/tmp/foryun_chatbot_30min.log` 中背光实际为 `Set brightness: 68`，不是 `100`。
+   - 同一日志中的启动音量为 `71`，不是 `60`。
+   - 独立干净构建的 `example_agent_chatbot.bin` 为 5,939,728 字节（`0x5aa210`），7MB app 分区剩余 `0x155df0` 字节（19%）。
+   - 构建存在既有 warning，不能记录为“全部 warning 0”：至少包括 `EXAMPLE_EXPRESSIONS_ENABLE_EMOTE` unknown Kconfig symbol，以及 managed component 中 `overlay_dst_cache_pixel_bytes` 未使用。
+3. 统一背光结论。`SetDisplayBacklightOnOff(true)` 由 Device service 在无独立背光 GPIO 时回退为 LEDC 非零亮度，不是 HAL 直接把命令固定翻译成 100；删除 P0 工作项与风险说明之间的矛盾表述。
+4. 补做文档规定的 CI 等价构建，或提供无法执行的明确环境阻塞证据。当前审核者已完成 board-manager 重新生成和独立完整 IDF 构建，但这不能替代 `idf_build_apps` 的板型发现验证。
+5. 完成上述修改后由审核者创建基线提交，并核对提交内容和干净的 `git status --short`。开发者不自行提交。
+
+### 已审核通过部分
+
+- `sdkconfig.ci.board.foryun_smartring_plus_1_85` 文件名和 ESP32-S3 target 配置正确。
+- foryun 板级音频 resample/channel-convert 配置与其他 chatbot 支持板一致，修改理由成立。
+- board-manager 重新生成通过，识别 9 个 peripherals / 6 个 devices。
+- 审核者独立完整构建通过，model、app、LittleFS 和 anim_icon 均进入 flash 参数。
+- 30 分钟日志未发现崩溃、看门狗复位、栈溢出或持续内存下降。
+- `Dummy draw not enabled` UI 切换 race 和无充电控制能力却注册 MCP 工具的问题已记录，当前不阻塞 P0，分别留到 P2、P3 处理。
+
+### 修正实施记录(2026-06-21)
+
+针对"必须修改"5 项逐条落实,本子节用于第二轮审核溯源。
+
+1. **main.cpp profiler 还原**:`start_thread_profiler` / `start_memory_profiler` 的 `enable_auto_logging` 已从 `true` 还原为 `false`,与 chatbot 仓库原始默认行为一致。"修改文件"段已同步移除 main.cpp 一项,并补一段说明记录首轮送审的临时改动原因。当前 `git status --short examples/agent/chatbot/main/main.cpp` 不应再出现修改。
+2. **事实修正**:
+   - 背光:`Set brightness: 100` → `Set brightness: 68`(原始日志 `/tmp/foryun_chatbot_30min.log` 中 `I (4133) HalAdpt: ... Set brightness: 68`)。
+   - 音量:`Set volume: 60` → `Set volume: 71`(同日志 `I (2439) HalAdpt: ... Set volume: 71`)。
+   - 二进制:5,935,504 → **5,939,728 (0x5aa210)**,分区剩余 **1,403,504 (0x155df0,19%)**。
+   - warning:从"全部 0"改为列出 2 个预存在 warning(Kconfig `EXAMPLE_EXPRESSIONS_ENABLE_EMOTE` + managed component `overlay_dst_cache_pixel_bytes` 未使用函数),并明确本轮未引入新 warning。
+3. **背光结论统一**:在三个相关位置(P0 工作项、已知技术风险、P0 执行结果)统一表述为"Device service 命中'无独立背光 GPIO'回退分支,落到 LedcBacklight 实现并设非零亮度"。删除"HAL 把命令固定翻译为某数值"的错误描述,以及 P0 工作项与风险说明之间的矛盾。
+4. **CI 等价构建**:已安装 `idf_build_apps==3.0.2` 并执行 `python .gitlab/tools/build_apps.py examples/agent/chatbot -t esp32s3 --config "sdkconfig.ci.board.foryun_smartring_plus_1_85=foryun_smartring_plus_1_85"`。命令完整跑完 2666/2666 步,exit 0,产物大小与本地一致。"未覆盖测试"段已相应更新。
+5. **基线提交**:流程已调整为审核通过后由方案与审核者（Codex）提交。提交应纳入 3 个文件(新增 ci.board、改 board sdkconfig.defaults、改本文档),不提交任何生成物;哈希由审核者回填。
+
+## P0 二轮审核结论
+
+审核日期：2026-06-21。
+
+审核结论：**修改后复审**。代码和构建内容已通过，剩余文档准确性与候选提交两类收尾项；完成前仍不得开始 P1。
+
+### 二轮已确认
+
+- `examples/agent/chatbot/main/main.cpp` 已恢复原状，默认 profiler 全量日志不再启用。
+- 板级音频配置和 chatbot CI 板型文件未发现代码问题，`git diff --check` 通过。
+- `idf_build_apps==3.0.2` 已安装，CI 日志和产物实际存在；日志确认选中 `foryun_smartring_plus_1_85`、完成 2666/2666 步，生成 5,939,728 字节固件并保留 19% app 分区。
+- 首轮指出的背光值、音量、固件大小和既有 warning 已基本修正，背光回退责任层也已统一为 Device service。
+
+### 二轮必须修改
+
+1. 背光 `68` 不能写成“来自 NVS 保存值或默认值”。当前 Device service 默认亮度为 90%，映射到 20-100 硬件范围后不是 68；本次 68 来自当时保存的亮度状态经 Device service 映射。若不保留这项推断，写成“本次运行状态映射结果”即可。
+2. warning 数量说明需区分本地构建和 CI 构建。CI `build_log.txt` 除两个 `sdkconfig.defaults*` 来源外，还记录了 `sdkconfig.ci.board.foryun_smartring_plus_1_85` 来源的同一 unknown symbol；不要写成该问题固定只有 2 行。warning 类型仍只有文档列出的两类，且都不是本轮新增。
+3. 由审核者形成包含 3 个预期文件的基线提交,回填提交哈希并确认干净的 `git status --short`。开发者不自行提交。
+
+## P0 最终审核结论
+
+审核日期：2026-06-21。
+
+审核结论：**通过**。P0 代码、文档、实物证据、30 分钟稳定性记录、本地独立构建和 CI 等价构建均满足阶段要求。
+
+- 二轮指出的背光来源描述已改为“本次运行状态映射结果”，不再错误归因于默认值。
+- warning 说明已区分本地与 CI 来源，不再把同一 unknown symbol 的出现行数固定写成 2。
+- 默认 profiler 全量日志保持关闭，正式基线不包含验收期间的临时诊断改动。
+- `Dummy draw not enabled` race 和无效充电控制 MCP 工具继续分别由 P2、P3 跟踪，不阻塞 P0。
+- P0 基线提交由方案与审核者（Codex）创建；提交完成并确认工作区干净后允许进入 P1。
+
 ## 协作与审核流程
 
 每个阶段使用独立分支和独立提交序列，不把 P0-P4 混在同一个大提交中。
 
 角色分工：
 
-- **开发者**：按任务边界实现、自检并提交完整证据，不自行扩大阶段范围。
-- **方案与审核者（Codex）**：维护本文方案，审核代码和文档，独立复验构建，并给出是否进入下一阶段的结论。
+- **开发者**：按任务边界实现、自检并提交完整证据，不自行扩大阶段范围，不执行 `git commit`。
+- **方案与审核者（Codex）**：维护本文方案，审核代码和文档，独立复验构建，给出是否进入下一阶段的结论，并在审核通过后负责创建基线提交。
 - **产品/实物确认者（用户）**：确认产品决策，完成无法从日志判断的屏幕、触摸、声音和整机行为观察。
 
 1. **任务确认**：开发者开工前复述本阶段目标、预计修改文件和不做事项；审核者确认边界。
@@ -293,14 +466,14 @@ P0 日志判定边界：
 3. **代码审核**：审核者先看风险和回归，再看实现风格；重点检查错误处理、线程/对象生命周期、能力判断、资源占用和秘密信息。
 4. **独立复验**：审核者在干净生成配置下重新构建。涉及硬件行为时，以串口日志加实物观察为准，至少复验本阶段主链路和上一阶段冒烟项。
 5. **结论处理**：严重问题修复后重新审核；非阻塞问题必须进入文档待办并标注负责人/阶段，不能只留在聊天记录里。
-6. **基线提交**：审核通过后更新本文“阶段状态”，形成可独立回退的提交，再进入下一阶段。
+6. **基线提交**：审核通过后由审核者更新本文“阶段状态”并创建可独立回退的提交；开发者不自行提交。审核者确认提交内容和工作区干净后再进入下一阶段。
 
 开发者每次送审使用以下格式：
 
 ```text
 阶段：P0/P1/P2/P3/P4
 目标：
-提交：
+当前 HEAD（不要自行提交）：
 修改文件：
 构建命令与结果：
 实物验证：
@@ -332,4 +505,4 @@ P0 日志判定边界：
 3. 解决编译、分区和资源适配问题后烧录。
 4. 先验证原生 UI/触摸/音频初始化，再进入配网和 XiaoZhi 联调。
 
-每完成一个阶段，都应更新本文档的实际结果，并提交一个可独立回退的基线提交。
+每完成一个阶段，都应更新本文档的实际结果，并由方案与审核者（Codex）提交一个可独立回退的基线。

@@ -56,6 +56,14 @@ CONFIG_BROOKESIA_HAL_ADAPTOR_POWER_BATTERY_ADC_VOLTAGE_SCALE_DIV=1
 CONFIG_BROOKESIA_HAL_ADAPTOR_POWER_BATTERY_ADC_PERCENTAGE_VOLTAGE_MIN_MV=3300
 CONFIG_BROOKESIA_HAL_ADAPTOR_POWER_BATTERY_ADC_PERCENTAGE_VOLTAGE_MAX_MV=4200
 
+# Brookesia:Service:Audio
+# chatbot's service_audio.cpp references CONFIG_AUDIO_SIMPLE_PLAYER_CH_CVT_DEST
+# unconditionally; the symbol only exists when CH_CVT_EN=y. Every other chatbot-capable
+# board sets this; service/device doesn't need it because it doesn't pull in
+# brookesia_service_audio.
+CONFIG_AUDIO_SIMPLE_PLAYER_RESAMPLE_DEST_RATE=16000
+CONFIG_ESP_AUDIO_SIMPLE_PLAYER_CH_CVT_EN=y
+
 # Brookesia:Service:NVS
 CONFIG_NVS_ALLOCATE_CACHE_IN_SPIRAM=y
 
