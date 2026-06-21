@@ -33,7 +33,7 @@
 | --- | --- | --- |
 | 硬件 bring-up | 已完成 | 板级代码基线为 `f5fc6a6`，详见 bring-up 文档 |
 | P0 正式应用基线 | 已完成 | 基线提交 `2b17084`，见本文“P0 最终审核结论” |
-| P1 联网与对话 | 未开始 | 必须在 P0 审核通过后开始 |
+| P1 联网与对话 | 进行中 | 文本和语音回复已闭环；内存、回声和打断仍待验证 |
 | P2 圆屏 UI | 未开始 | 必须先获得 P1 稳定主链路 |
 | P3 产品行为 | 未开始 | 产品决策待确认 |
 | P4 发布准备 | 未开始 | 是否支持 OTA 待确认 |
@@ -450,6 +450,37 @@ idf.py -B ../../5.5/build_esp32s3_foryun_chatbot -p /dev/ttyACM0 flash
 - 默认 profiler 全量日志保持关闭，正式基线不包含验收期间的临时诊断改动。
 - `Dummy draw not enabled` race 和无效充电控制 MCP 工具继续分别由 P2、P3 跟踪，不阻塞 P0。
 - P0 基线已由方案与审核者（Codex）提交为 `2b17084`；完成本次哈希回填并确认工作区干净后允许进入 P1。
+
+## P1 音频无声诊断与修复（2026-06-21）
+
+现象：XiaoZhi 能联网并显示用户/助手对话文字，但助手回复没有声音。
+
+根因与伴随问题：
+
+1. foryun 板只开启了声道转换，未明确目标声道和位宽。Kconfig 默认把播放器配置为双声道，而本板 bring-up 已验证的 ES8311 喇叭链路是 `16000 Hz / 16-bit / mono`，实际只启用左 DAC 声道。
+2. 单通道录音仍使用板级通道标签 `FC` 作为 AFE 布局。当前 AFE 只接受 `M/R/N`，启动时明确报 `input format: FC is error`，导致 recorder/encoder 打不开。
+
+板级修复仅修改 `foryun_smartring_plus_1_85/sdkconfig.defaults.board`：
+
+```text
+CONFIG_AUDIO_SIMPLE_PLAYER_CH_CVT_DEST=1
+CONFIG_ESP_AUDIO_SIMPLE_PLAYER_BIT_CVT_EN=y
+CONFIG_AUDIO_SIMPLE_PLAYER_BIT_CVT_DEST_16BIT=y
+CONFIG_BROOKESIA_HAL_ADAPTOR_AUDIO_CODEC_RECORDER_MIC_LAYOUT="M"
+```
+
+审核者删除旧 Board Manager 生成物并重新执行 `gen-bmgr-config`，确认识别 9 个 peripherals / 6 个 devices；随后完成 2597/2597 步干净构建并烧录。固件 `example_agent_chatbot.bin` 为 `0x5aa280` 字节，7MB app 分区剩余 19%。
+
+烧录后的串口证据：
+
+- I2S TX：`16000 Hz / 16-bit / MONO / slot_mask 0x1`。
+- Audio Simple Player：`Dest rate:16000`、`Dest channels:1`、`Dest bits:16`。
+- AFE：`total_ch_num:1`、`mic_num:1 [ch0]`，encoder 成功启动，不再出现 `FC is error`。
+- XiaoZhi 收到并显示完整回复；Opus 解码器把输出缓冲从 1024 扩到每帧 1920 字节，播放写入链路无错误。
+
+当前结论：软件侧无声问题已修复并烧录，用户已确认实物恢复出声，音频故障修复通过。单麦布局没有 playback reference，日志显示 AEC 自动关闭；这不阻塞普通半双工对话，但 P1 的回声和打断能力必须单独验证。
+
+另发现 P1 阻塞问题：对话完成后外部 PSRAM 余量约 108KB，加载约 100KB 的 listening 动画失败；用户实物确认返回动画时出现花屏，但系统没有死机。该现象与串口中的 `Failed to allocate memory: 100609 bytes`、`Failed to acquire animation data` 和 `Failed to set listen animation` 一致，与音频无声无直接关系。开发者下一步负责定位和降低对话/动画并发内存占用，修复后必须复测多轮对话及动画状态切换；完成前 P1 不通过。
 
 ## 协作与审核流程
 
