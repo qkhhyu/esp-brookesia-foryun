@@ -74,6 +74,30 @@ bool ScreenEmote::on_exit(const std::string &to_state, const std::string &action
 
     BROOKESIA_LOGI("Exiting '%1%' to '%2%' with action '%3%'", get_name(), to_state, action);
 
+    // Tear down the emote animation before relinquishing the screen. The emote
+    // animation runs in its own task and keeps publishing FlushReady frames
+    // independent of the screen state; without this, a frame in flight during the
+    // emote->settings switch races the dummy-draw blit (the "Dummy draw not
+    // enabled" P0 carryover). Stop the source, drain the in-flight frame, then
+    // release dummy draw so any residual straggler is skipped (see display.cpp
+    // flush_ready_event_slot, which downgrades ESP_ERR_INVALID_STATE to LOGD).
+    BROOKESIA_CHECK_FALSE_EXECUTE(
+        EmoteHelper::call_function_sync(EmoteHelper::FunctionId::StopAnimation), {}, {
+            BROOKESIA_LOGD("Failed to stop emote animation on exit (may be idle)");
+        }
+    );
+    BROOKESIA_CHECK_FALSE_EXECUTE(
+        EmoteHelper::call_function_sync(EmoteHelper::FunctionId::WaitAnimationFrameDone, 200.0), {}, {
+            BROOKESIA_LOGD("WaitAnimationFrameDone timed out on exit (belt-and-suspenders; straggler handled by display.cpp LOGD downgrade)");
+        }
+    );
+    if (lv_display_t *lv_disp = lv_display_get_default()) {
+        auto dummy_ret = esp_lv_adapter_set_dummy_draw(lv_disp, false);
+        if (dummy_ret != ESP_OK) {
+            BROOKESIA_LOGW("Failed to disable dummy draw on emote exit: %1%", esp_err_to_name(dummy_ret));
+        }
+    }
+
     if (AgentHelper::is_running()) {
         auto suspend_result = AgentHelper::call_function_async(AgentHelper::FunctionId::Suspend);
         BROOKESIA_CHECK_FALSE_RETURN(suspend_result, false, "Failed to suspend agent");

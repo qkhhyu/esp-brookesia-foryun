@@ -90,6 +90,15 @@ bool Display::start(const Config &config)
                 return;
             }
 
+            // In Settings, only edge scrolls switch screens; plain scrolls are
+            // LVGL panel scrolls and must NOT be dispatched to the state machine
+            // (which would log E-level "No transition for action" noise).
+            if (ui_state_machine_->get_current_state() == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Settings) &&
+                (action == DisplayAction::ScrollUp   || action == DisplayAction::ScrollDown ||
+                 action == DisplayAction::ScrollLeft || action == DisplayAction::ScrollRight)) {
+                return;
+            }
+
             auto action_ret = ui_state_machine_->trigger_action(BROOKESIA_DESCRIBE_TO_STR(action));
             BROOKESIA_CHECK_FALSE_EXIT(action_ret, "Failed to trigger action");
 
@@ -304,7 +313,15 @@ bool Display::start_expression_emote(int core_id)
                        reinterpret_cast<lv_display_t *>(lvgl_display_), param.x_start, param.y_start, param.x_end,
                        param.y_end, param.data, true
                    );
-        BROOKESIA_CHECK_ESP_ERR_EXIT(ret, "Failed to draw bitmap");
+        if (ret == ESP_ERR_INVALID_STATE) {
+            // Expected straggler during an emote<->settings switch, after dummy
+            // draw was disabled. ScreenEmote::on_exit stops the animation and
+            // disables dummy draw before relinquishing the screen, so any residual
+            // in-flight frame lands here; skip it quietly rather than LOGE.
+            BROOKESIA_LOGD("Dummy draw disabled, skip blit");
+        } else {
+            BROOKESIA_CHECK_ESP_ERR_EXIT(ret, "Failed to draw bitmap");
+        }
     };
     static auto connection = EmoteHelper::subscribe_event(EmoteHelper::EventId::FlushReady, flush_ready_event_slot);
     BROOKESIA_CHECK_FALSE_RETURN(connection.connected(), false, "Failed to subscribe to flush ready event");

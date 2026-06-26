@@ -10,6 +10,8 @@
 #include "modules/display/squareline_ui/ui.h"
 #include "brookesia/agent_helper.hpp"
 #include "brookesia/service_helper.hpp"
+#include "esp_netif.h"
+#include "lwip/ip4_addr.h"
 #include "settings.hpp"
 
 using namespace esp_brookesia;
@@ -63,6 +65,18 @@ ScreenSettings::ScreenSettings():
     BROOKESIA_CHECK_FALSE_EXECUTE(init_reset(), {}, {
         BROOKESIA_LOGE("Failed to init reset");
     });
+
+    // P2: Enable vertical scrolling on the 240x240 settings panel so the
+    // status section (battery / storage / WiFi / IP labels added below)
+    // and controls all fit without being cropped. The panel is already
+    // centered and fully inside the 360 round display (half-diagonal ~170 px
+    // < inscribed-circle radius 180 px), so no circle clip is needed.
+    lv_obj_add_flag(ui_SettingsPanelMain, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(ui_SettingsPanelMain, LV_DIR_VER);
+
+    BROOKESIA_CHECK_FALSE_EXECUTE(init_status(), {}, {
+        BROOKESIA_LOGE("Failed to init status");
+    });
 }
 
 ScreenSettings::~ScreenSettings()
@@ -92,6 +106,9 @@ bool ScreenSettings::on_enter(const std::string &from_state, const std::string &
     BROOKESIA_CHECK_FALSE_EXECUTE(enter_process_agent(), {}, {
         BROOKESIA_LOGE("Failed to enter process agent");
     });
+    BROOKESIA_CHECK_FALSE_EXECUTE(enter_process_status(), {}, {
+        BROOKESIA_LOGE("Failed to enter process status");
+    });
 
     lv_display_t *lv_disp = lv_display_get_default();
     BROOKESIA_CHECK_NULL_RETURN(lv_disp, false, "Failed to get default display");
@@ -111,9 +128,13 @@ bool ScreenSettings::on_exit(const std::string &to_state, const std::string &act
 
     brightness_changed_connection_.disconnect();
     volume_changed_connection_.disconnect();
+    battery_changed_connection_.disconnect();
 
     BROOKESIA_CHECK_FALSE_EXECUTE(exit_process_agent(), {}, {
         BROOKESIA_LOGE("Failed to exit process agent");
+    });
+    BROOKESIA_CHECK_FALSE_EXECUTE(exit_process_status(), {}, {
+        BROOKESIA_LOGE("Failed to exit process status");
     });
 
     return true;
@@ -254,7 +275,7 @@ bool ScreenSettings::init_wifi()
                 BROOKESIA_CHECK_FALSE_EXIT(parse_result, "Failed to parse soft AP params");
 
                 auto message =
-                    (boost::format("SoftAP started. Please connect to %1%(PWD:%2%) or scan the QR code on the emote screen") %
+                    (boost::format("SoftAP started. Please connect to %1%(PWD:%2%)") %
                      soft_ap_params.ssid % soft_ap_params.password).str();
                 auto send_result = Display::get_instance().send_display_task([message]() {
                     lv_label_set_text(ui_SettingsLabelWifiSsidText, message.c_str());
@@ -675,4 +696,214 @@ bool ScreenSettings::exit_process_agent()
     BROOKESIA_CHECK_FALSE_RETURN(wifi_state_result, true, "Failed to get WiFi state");
 
     return true;
+}
+
+// ---- P2: round-screen status section -------------------------------------
+
+bool ScreenSettings::init_status()
+{
+    BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+
+    auto get_device_capabilities_result = DeviceHelper::call_function_sync<boost::json::object>(
+        DeviceHelper::FunctionId::GetCapabilities
+    );
+    BROOKESIA_CHECK_FALSE_RETURN(
+        get_device_capabilities_result, true,
+        "Failed to get device capabilities for status: %1%", get_device_capabilities_result.error()
+    );
+    DeviceHelper::Capabilities device_capabilities;
+    auto convert_result = BROOKESIA_DESCRIBE_FROM_JSON(get_device_capabilities_result.value(), device_capabilities);
+    BROOKESIA_CHECK_FALSE_RETURN(convert_result, true, "Failed to convert capabilities for status");
+
+    if (device_capabilities.find(std::string(hal::PowerBatteryIface::NAME)) != device_capabilities.end()) {
+        is_battery_available_ = true;
+    }
+    if (device_capabilities.find(std::string(hal::StorageFsIface::NAME)) != device_capabilities.end()) {
+        is_storage_available_ = true;
+    }
+
+    // Four status labels, appended as children of the scrollable settings panel
+    status_battery_label_ = lv_label_create(ui_SettingsPanelMain);
+    lv_label_set_long_mode(status_battery_label_, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
+    lv_obj_set_width(status_battery_label_, lv_pct(90));
+    lv_label_set_text(status_battery_label_, is_battery_available_ ? "Battery: --" : "Battery: N/A");
+
+    status_storage_label_ = lv_label_create(ui_SettingsPanelMain);
+    lv_label_set_long_mode(status_storage_label_, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
+    lv_obj_set_width(status_storage_label_, lv_pct(90));
+    lv_label_set_text(status_storage_label_, is_storage_available_ ? "Storage: --" : "Storage: N/A");
+
+    status_wifi_state_label_ = lv_label_create(ui_SettingsPanelMain);
+    lv_label_set_long_mode(status_wifi_state_label_, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
+    lv_obj_set_width(status_wifi_state_label_, lv_pct(90));
+    lv_label_set_text(status_wifi_state_label_, "WiFi: --");
+
+    status_wifi_ip_label_ = lv_label_create(ui_SettingsPanelMain);
+    lv_label_set_long_mode(status_wifi_ip_label_, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
+    lv_obj_set_width(status_wifi_ip_label_, lv_pct(90));
+    lv_label_set_text(status_wifi_ip_label_, "IP: --");
+
+    return true;
+}
+
+bool ScreenSettings::enter_process_status()
+{
+    BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+
+    // Initial reads run on the display task (LVGL thread)
+    Display::get_instance().send_display_task([this]() {
+        refresh_battery_ui();
+        refresh_storage_ui();
+        refresh_wifi_status_ui();
+    });
+
+    if (is_battery_available_) {
+        battery_changed_connection_ = DeviceHelper::subscribe_event(
+            DeviceHelper::EventId::PowerBatteryStateChanged,
+            [this](const std::string &/*event_name*/, const boost::json::object &/*state*/) {
+                Display::get_instance().send_display_task([this]() {
+                    refresh_battery_ui();
+                });
+            }
+        );
+    }
+
+    return true;
+}
+
+bool ScreenSettings::exit_process_status()
+{
+    BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+    battery_changed_connection_.disconnect();
+    return true;
+}
+
+void ScreenSettings::refresh_battery_ui() const
+{
+    if (!is_battery_available_ || !status_battery_label_) {
+        return;
+    }
+
+    auto result = DeviceHelper::call_function_sync<boost::json::object>(
+        DeviceHelper::FunctionId::GetPowerBatteryState
+    );
+    if (!result) {
+        lv_label_set_text(status_battery_label_, "Battery: --");
+        return;
+    }
+
+    auto &state = result.value();
+
+    // boost::json may store numeric values as either int64 or double;
+    // use a tolerant extraction that accepts both.
+    auto json_to_int64 = [](const boost::json::value &v) -> int64_t {
+        if (v.is_int64()) {
+            return v.as_int64();
+        }
+        if (v.is_double()) {
+            return static_cast<int64_t>(v.as_double());
+        }
+        if (v.is_uint64()) {
+            return static_cast<int64_t>(v.as_uint64());
+        }
+        return 0;
+    };
+
+    int64_t voltage_mv = 0;
+    if (state.contains("voltage_mv")) {
+        voltage_mv = json_to_int64(state.at("voltage_mv"));
+    }
+    int64_t percentage = -1;
+    if (state.contains("percentage") && !state.at("percentage").is_null()) {
+        percentage = json_to_int64(state.at("percentage"));
+    }
+
+    char buf[64];
+    if (percentage >= 0) {
+        snprintf(buf, sizeof(buf), "Battery: %lld%%  %.2fV", percentage, voltage_mv / 1000.0);
+    } else {
+        snprintf(buf, sizeof(buf), "Battery: --  %.2fV", voltage_mv / 1000.0);
+    }
+    lv_label_set_text(status_battery_label_, buf);
+}
+
+void ScreenSettings::refresh_storage_ui() const
+{
+    if (!is_storage_available_ || !status_storage_label_) {
+        return;
+    }
+
+    auto fs_result = DeviceHelper::call_function_sync<boost::json::array>(
+        DeviceHelper::FunctionId::GetStorageFileSystems
+    );
+    if (!fs_result || fs_result.value().empty()) {
+        lv_label_set_text(status_storage_label_, "Storage: --");
+        return;
+    }
+
+    auto mount_point_obj = fs_result.value()[0].as_object();
+    if (!mount_point_obj.contains("mount_point")) {
+        lv_label_set_text(status_storage_label_, "Storage: --");
+        return;
+    }
+    std::string mount_point(mount_point_obj.at("mount_point").as_string());
+
+    auto cap_result = DeviceHelper::call_function_sync<boost::json::object>(
+        DeviceHelper::FunctionId::GetStorageFileSystemCapacity, mount_point
+    );
+    if (!cap_result) {
+        lv_label_set_text(status_storage_label_, "Storage: --");
+        return;
+    }
+
+    auto &cap = cap_result.value();
+    int64_t total_bytes = 0;
+    if (cap.contains("total_bytes")) {
+        auto &tb = cap.at("total_bytes");
+        total_bytes = tb.is_int64() ? tb.as_int64() : tb.is_double() ? static_cast<int64_t>(tb.as_double()) : tb.is_uint64() ? static_cast<int64_t>(tb.as_uint64()) : 0;
+    }
+    int64_t free_bytes = 0;
+    if (cap.contains("free_bytes")) {
+        auto &fb = cap.at("free_bytes");
+        free_bytes = fb.is_int64() ? fb.as_int64() : fb.is_double() ? static_cast<int64_t>(fb.as_double()) : fb.is_uint64() ? static_cast<int64_t>(fb.as_uint64()) : 0;
+    }
+
+    char buf[64];
+    if (total_bytes >= 1024 * 1024) {
+        snprintf(buf, sizeof(buf), "Storage: %.1f/%.1f MB free",
+                 free_bytes / (1024.0 * 1024.0), total_bytes / (1024.0 * 1024.0));
+    } else {
+        snprintf(buf, sizeof(buf), "Storage: %.1f/%.1f KB free",
+                 free_bytes / 1024.0, total_bytes / 1024.0);
+    }
+    lv_label_set_text(status_storage_label_, buf);
+}
+
+void ScreenSettings::refresh_wifi_status_ui() const
+{
+    if (!status_wifi_state_label_ || !status_wifi_ip_label_) {
+        return;
+    }
+
+    // Wi-Fi SSID is already tracked by init_wifi(); show it as connection status
+    if (!wifi_ssid_.empty()) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "WiFi: %s", wifi_ssid_.c_str());
+        lv_label_set_text(status_wifi_state_label_, buf);
+    } else {
+        lv_label_set_text(status_wifi_state_label_, "WiFi: Disconnected");
+    }
+
+    // Read IP directly from the STA netif (tech-debt: WifiHelper has no IP API)
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (netif) {
+        esp_netif_ip_info_t ip_info;
+        if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
+            char ip_buf[32];
+            snprintf(ip_buf, sizeof(ip_buf), "IP: " IPSTR, IP2STR(&ip_info.ip));
+            lv_label_set_text(status_wifi_ip_label_, ip_buf);
+            return;
+        }
+    }
+    lv_label_set_text(status_wifi_ip_label_, "IP: --");
 }

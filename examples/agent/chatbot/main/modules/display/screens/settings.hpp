@@ -25,18 +25,26 @@ private:
     bool init_volume();
     bool init_agent();
     bool init_reset();
+    bool init_status();
 
     bool enter_process_brightness();
     bool enter_process_volume();
     bool enter_process_agent();
+    bool enter_process_status();
 
     bool exit_process_agent();
+    bool exit_process_status();
 
     void refresh_brightness_ui() const;
     void refresh_volume_ui() const;
+    void refresh_battery_ui() const;
+    void refresh_storage_ui() const;
+    void refresh_wifi_status_ui() const;
 
     bool is_backlight_available_ = false;
     bool is_volume_available_ = false;
+    bool is_battery_available_ = false;
+    bool is_storage_available_ = false;
     int current_brightness_ = 0;
     int current_volume_ = 0;
 
@@ -44,8 +52,16 @@ private:
     std::string wifi_ssid_ = "";
     std::vector<std::string> agents_;
     std::string target_agent_ = "";
+
+    // Status section widgets (appended to ui_SettingsPanelMain)
+    lv_obj_t *status_battery_label_ = nullptr;
+    lv_obj_t *status_storage_label_ = nullptr;
+    lv_obj_t *status_wifi_state_label_ = nullptr;
+    lv_obj_t *status_wifi_ip_label_ = nullptr;
+
     esp_brookesia::service::EventRegistry::SignalConnection agent_general_event_connection_;
     esp_brookesia::service::EventRegistry::SignalConnection brightness_changed_connection_;
     esp_brookesia::service::EventRegistry::SignalConnection volume_changed_connection_;
+    esp_brookesia::service::EventRegistry::SignalConnection battery_changed_connection_;
     std::vector<esp_brookesia::service::EventRegistry::SignalConnection> service_connections_;
 };

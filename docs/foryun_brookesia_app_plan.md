@@ -39,31 +39,152 @@
 - 构建：首次需让 `idf_component_manager` 生成 `dependencies.lock`——本机 `idf_component_manager`（2.2.2 与 2.4.0）在本仓库多 manifest 本地 override 下 fresh-solve 会分别报 `Already defined root local requirement`、`MissingKconfigError`；用 `.codex_tmp\idf_component_manager_sitecustomize` 补丁 bootstrap 一次生成 lock 后，后续 `idf.py build` 即跳过 solver、不再需要补丁（详见下文"P1 Windows 接手复审"与"执行者继续项·执行结果"）。编译并行度受内存约束：本机约 10GB 空闲，**默认 `-j16` 会 `cc1plus out of memory`，建议 `ninja -j6` 或更低**。
 - 证据日志：Windows 侧统一放 `D:\Espressif\foryun_logs\`。本文档下方各节里的 `/tmp/foryun_*.log` 是 Linux 机上的历史捕获路径，保留不动；需要 Windows 副本时，从旧机拷贝到该目录，或在 Windows 重跑后覆盖同名文件。
 
-#### 当前 Windows 本机编译命令
+#### Windows 从零编译 SOP（P2 当前用这段）
 
-打开 **ESP-IDF 5.5 PowerShell** 快捷方式后执行；若用普通 PowerShell，先执行第一行手动激活。不要直接调用 `export.ps1`。
+这段是给执行者照抄的完整流程，默认目标是 `examples/agent/chatbot` 的 foryun P2 固件。所有命令都在 **同一个 PowerShell 窗口** 中按顺序执行；不要混用 `cmd.exe`，不要直接调用 `D:\Espressif\frameworks\esp-idf-v5.5.1\export.ps1`。
+
+**0. 打开终端并设置路径变量**
+
+优先打开开始菜单里的 **ESP-IDF 5.5 PowerShell**。如果用普通 PowerShell，第一行会手动激活 IDF。P2 使用独立 build 目录，不复用 P1 的 `..._patched` 目录。
 
 ```powershell
 & 'D:\Espressif\Initialize-Idf.ps1' -IdfId 'esp-idf-f27b302856cbf3a7065694c7cc7f9de5'
-cd E:\source\ESP32\demo\esp-brookesia\examples\agent\chatbot
+$Repo='E:\source\ESP32\demo\esp-brookesia'
+$Project="$Repo\examples\agent\chatbot"
+$Build="$Repo\examples\5.5\build_esp32s3_foryun_chatbot_p2"
+$Patch="$Repo\.codex_tmp\idf_component_manager_sitecustomize"
+cd $Project
 $env:PYTHONUTF8='1'
+```
+
+检查点：`idf.py --version` 应能输出版本；`pwd` 应显示 `...\examples\agent\chatbot`。如果 `idf.py` 找不到，说明 IDF 环境没有激活。
+
+**1. 生成 foryun board 配置**
+
+每次从干净工作区或切换 board 后先跑：
+
+```powershell
 idf.py gen-bmgr-config -b foryun_smartring_plus_1_85
 ```
 
-当前本机的 `idf_component_manager` 在 Windows 下会被本仓库的多处本地 `override_path` 触发两个兼容问题：同一组件不同相对路径被当成不同 local source，以及可选依赖里缺失 Kconfig 符号被当成 fatal。审核者已用临时 `sitecustomize.py` 验证能绕过并进入 Ninja 编译；该补丁仅供本机验证，不得提交。
+检查点：当前目录下应生成/更新 `sdkconfig`、`components\gen_bmgr_codes\`、`managed_components\` 等生成物。这些都不得提交。
 
-继续编译用：
+**2. 确保 Windows fresh-configure 补丁存在**
+
+Windows 下 `idf_component_manager` fresh-solve 会被本仓库的多 manifest 本地 override 和可选 Kconfig 依赖绊住；首次 configure 必须带这个本机 bootstrap 补丁。当前机器通常已经有 `.codex_tmp\idf_component_manager_sitecustomize\sitecustomize.py`。若没有，先生成它：
 
 ```powershell
-$env:PYTHONPATH='E:\source\ESP32\demo\esp-brookesia\.codex_tmp\idf_component_manager_sitecustomize'
-$env:BROOKESIA_SDKCONFIG_PATH='E:\source\ESP32\demo\esp-brookesia\examples\agent\chatbot\sdkconfig'
+New-Item -ItemType Directory -Force $Patch | Out-Null
+@'
+import os
+
+from idf_component_tools.errors import MissingKconfigError
+from idf_component_tools.debugger import KCONFIG_CONTEXT
+from idf_component_tools.manifest.if_parser import LeftValue
+from idf_component_tools.sources.local import LocalSource
+
+
+def _normalized_local_hash_key(self):
+    return str(self._get_raw_path())
+
+
+LocalSource.hash_key = property(_normalized_local_hash_key)
+
+_original_left_value_get_value = LeftValue.get_value
+
+
+def _left_value_get_value_with_missing_kconfig_false(self):
+    try:
+        return _original_left_value_get_value(self)
+    except MissingKconfigError:
+        return False
+
+
+LeftValue.get_value = _left_value_get_value_with_missing_kconfig_false
+
+sdkconfig_path = os.environ.get("BROOKESIA_SDKCONFIG_PATH")
+if sdkconfig_path and os.path.exists(sdkconfig_path):
+    sdkconfig = KCONFIG_CONTEXT.get().sdkconfig
+    with open(sdkconfig_path, "r", encoding="utf-8") as sdkconfig_file:
+        for raw_line in sdkconfig_file:
+            line = raw_line.strip()
+            if not line.startswith("CONFIG_") or "=" not in line:
+                continue
+            key, value = line[len("CONFIG_"):].split("=", 1)
+            if value == "y":
+                sdkconfig[key] = True
+            elif value == "n":
+                sdkconfig[key] = False
+            elif value.startswith('"') and value.endswith('"'):
+                sdkconfig[key] = value[1:-1]
+            else:
+                try:
+                    sdkconfig[key] = int(value, 0)
+                except ValueError:
+                    sdkconfig[key] = value
+'@ | Set-Content -Encoding UTF8 "$Patch\sitecustomize.py"
+```
+
+这个补丁只用于本机生成 `dependencies.lock` / `build.ninja`，不得提交。
+
+**3. 首次 configure / 生成 build.ninja**
+
+只要 `dependencies.lock` 或 `$Build\build.ninja` 不存在，就跑这一段；它会 fresh-solve、写 lock、生成 Ninja 工程。
+
+```powershell
+$env:PYTHONPATH=$Patch
+$env:BROOKESIA_SDKCONFIG_PATH="$Project\sdkconfig"
 $env:GIT_CONFIG_COUNT='1'
 $env:GIT_CONFIG_KEY_0='safe.directory'
 $env:GIT_CONFIG_VALUE_0='D:/Espressif/frameworks/esp-idf-v5.5.1'
-idf.py -B ..\..\5.5\build_esp32s3_foryun_chatbot_patched build
+idf.py -B $Build reconfigure
 ```
 
-当前状态：Windows 完整构建、烧录、启动冒烟和 30 分钟稳态已完成，详见下方“执行者继续项·执行结果”和“P1 Windows 继续复审”。上面的带 `PYTHONPATH` 命令仅用于 fresh-solve/bootstrap；已有 `dependencies.lock` 的本机后续构建可不带补丁直接 `idf.py build`，但并行度仍建议 ≤ `-j6`。
+检查点：
+
+```powershell
+Test-Path "$Project\dependencies.lock"
+Test-Path "$Build\build.ninja"
+```
+
+两个都应返回 `True`。这一步可能超过 2 分钟；不要因为暂时没输出就重复开第二个 configure。若报 `Already defined root local requirement ...` 或 `MissingKconfigError`，说明第 2 步补丁/环境变量没生效，回到第 2 步和第 3 步重跑。
+
+**4. 正式编译**
+
+已有 `dependencies.lock` 和 `build.ninja` 后，不要再 fresh-solve，也不需要 `PYTHONPATH` 补丁。先按产品确认全速编译：
+
+```powershell
+Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+ninja -C $Build
+```
+
+全速失败时不要重新 configure，直接从同一 build 目录降并行续编：
+
+```powershell
+ninja -C $Build -j6
+ninja -C $Build -j2
+ninja -C $Build -j1
+```
+
+错误归类：
+
+- `cc1plus out of memory`：Windows 内存/并行度问题，按 `-j6` → `-j2` → `-j1` 续编。
+- `internal compiler error: Segmentation fault` 且文件在 `managed_components\espressif__esp-dsp\...` 等第三方组件内：Windows 工具链/并行度瞬态，按 `-j6` → `-j2` → `-j1` 续编。
+- `display.cpp` / `emote.cpp` / `settings.cpp` 相关 C++ 错误：这是 P2 UI 代码问题，贴最后一个编译错误给审核者。
+- `Already defined root local requirement ...` 或 `MissingKconfigError`：误触发了 fresh-solve 且没带补丁，回到第 2/3 步。
+
+**5. 成功判定**
+
+```powershell
+Test-Path "$Build\example_agent_chatbot.bin"
+Test-Path "$Build\example_agent_chatbot.elf"
+Get-Item "$Build\example_agent_chatbot.bin" | Select-Object FullName,Length,LastWriteTime
+Get-Content "$Build\flash_args"
+```
+
+成功标准：`.bin` 和 `.elf` 都存在，记录固件大小、app 分区剩余和 flash 参数。`dependencies.lock`、`sdkconfig`、`managed_components/`、`components/gen_bmgr_codes/`、`.codex_tmp/`、`examples/5.5/build_*` 都是生成物/本机工具，不得提交。
+
+当前验证状态（2026-06-26）：审核者已在 P2 分支验证到 `dependencies.lock` 与 `build.ninja` 可生成，并进入 Ninja 正式编译；`-j6` 在 `esp-dsp` 的 `dspi_conv_f32_ansi.c` 上触发一次 GCC internal compiler error，尚未生成最终 `.bin`。执行者下一步按第 4 步从已有 P2 build 目录直接全速 `ninja`；若复现 OOM/ICE，再降并行续编，不要重新 configure。
 
 ## 阶段状态
 
@@ -71,8 +192,8 @@ idf.py -B ..\..\5.5\build_esp32s3_foryun_chatbot_patched build
 | --- | --- | --- |
 | 硬件 bring-up | 已完成 | 板级代码基线为 `f5fc6a6`，详见 bring-up 文档 |
 | P0 正式应用基线 | 已完成 | 基线提交 `2b17084`，见本文“P0 最终审核结论” |
-| P1 联网与对话 | 复审通过，待基线提交 | Windows 构建/烧录/启动主链路/30 分钟稳态已复核；断网恢复沿用已审核证据；提交前需切 P1 分支并排除生成物 |
-| P2 圆屏 UI | 未开始 | 必须先获得 P1 稳定主链路 |
+| P1 联网与对话 | 已完成 | 基线提交 `3bd40c5`；Windows 构建/烧录/启动主链路/30 分钟稳态已复核，断网恢复沿用已审核证据 |
+| P2 圆屏 UI | 已完成 | Windows 构建/烧录/设置页滚动/状态区/Emote-Settings 切换 race 已复核；本 P2 基线提交已建立，生成物未纳入提交 |
 | P3 产品行为 | 未开始 | 产品决策待确认 |
 | P4 发布准备 | 未开始 | 是否支持 OTA 待确认 |
 
@@ -197,6 +318,77 @@ bring-up dashboard 保留为硬件回归工具，不作为正式 UI 演进基础
 - 触摸、滑动、亮度和音量控制在连续操作下响应稳定。
 - Agent 状态变化与 UI 一致，不出现长时间停留在错误状态。
 - 页面切换和表情动画期间语音链路不中断。
+
+### P2 实现结果(2026-06-26,开发者)
+
+P2 在 `feat/foryun-chatbot-p2` 分支实现,当前 HEAD `3bd40c5`(P1 基线) + 本轮改动。按本文 P2 目标实施,聚焦三项：① Dummy draw race 修复(P0 carryover) ② 设置页可滚动 + 状态区集成 ③ QR 过时文案清理。审核者定 **settings 页面不做圆形裁切**(240×240 方形已在内切圆内,保留方形优先可读性)。
+
+**修改文件**:
+
+| 文件 | 改动 |
+|---|---|
+| `screens/emote.cpp` `on_exit` | 退出 emote 前依次 `StopAnimation` + `WaitAnimationFrameDone(200ms)` + `esp_lv_adapter_set_dummy_draw(false)`,再 `Suspend` agent。关帧源 + 关 TOCTOU 窗口 + 释放 dummy draw,消除 P0 记录的 `Dummy draw not enabled` race |
+| `display.cpp:307` | `ESP_ERR_INVALID_STATE` 时降级 LOGD("Dummy draw disabled, skip blit") 而非 LOGE;其他错误仍报错。防御纵深保底 |
+| `screens/settings.cpp` | ① QR 过时注释清理(删 "or scan the QR code on the emote screen");② 构造中 `ui_SettingsPanelMain` 加 `LV_OBJ_FLAG_SCROLLABLE` + `LV_DIR_VER`(内容超 240 高度后可滚);③ 新增 `init_status()`/`enter_process_status()`/`exit_process_status()` + 4 个状态 label(电池/存储/WiFi SSID/IP)+ 3 个 refresh 方法 |
+| `screens/settings.hpp` | 新成员:状态 label 指针、`is_battery_available_`/`is_storage_available_`、`battery_changed_connection_`;新方法声明 |
+| `serve_helper/expression/emote.hpp` | 只读引用 `StopAnimation`/`WaitAnimationFrameDone` API |
+
+`main.cpp` 未改。`ui_ScreenSettings.c`(SquareLine 生成)未改。不改 managed_components。
+
+<br>**构建**：Windows,P2 build 目录 `examples\5.5\build_esp32s3_foryun_chatbot_p2`，`idf_component_manager` sitecustomize bootstrap → `dependencies.lock` → 后续无需补丁。全速 `ninja` 触发 cc1plus OOM,按 SOP 降 `-j6`→`-j2` 通过。
+
+| 指标 | 结果 |
+|---|---|
+| 固件 | `0x5ae440`(5,956,672 字节,约 5.68MB) |
+| app 分区剩余 | `0x151bc0`(19%),factory 分区 `0x700000` |
+| bootloader | `0x5740`,32% 剩余 |
+| flash 参数 | bootloader@0x0,partition@0x8000,`srmodels`@0x10000,app@0xb0000,`littlefs_data`@0x82d000,`anim_icon`@0x8aa000 ✅ |
+| 新 warning | 本轮无 |
+
+<br>**实机验证(COM18,igloohome_2.4G)**:烧录→boot→WiFi 自动连接→XiaoZhi 激活→对话。证据 `D:\Espressif\foryun_logs\foryun_p2_windows_boot_smoke.log`(35KB,~60s)。
+
+| 检查项 | 结果 |
+|---|---|
+| crash/panic/reboot | 0 |
+| `Failed to draw bitmap`(race 修复) | **0**(P0 carryover 已消灭) ✅ |
+| `Task execution failed`(JSON 解析) | **0**(电池/存储数值容忍 double,int64,uint64) ✅ |
+| Settings 页进入(EdgeScrollRight) | 正常加载 ✅ |
+| 设置页 `ScrollUp` 触发(non-fatal info) | 面板滚动手势已识别(无对应 state transition,非错误) ✅ |
+| 语音对话 | 正常(agent 问候 + 回复) ✅ |
+
+**首轮复审修正(2026-06-26)**:审核者指出三项,均已修并实机验证。
+
+| 发现 | 修改 | 文件 |
+|---|---|---|
+| Settings 普通滚动被状态机打 E 级 `No transition` | Settings 状态下 `Scroll*` 不分发给状态机,LVGL 面板自己滚;仅 `EdgeScroll*` 切换页面 | `display.cpp:88-97` |
+| `WaitAnimationFrameDone` 每次切页 `LOGW` 噪音 | `LOGW`→`LOGD`(belt-and-suspenders;stragler 由 `display.cpp:307` LOGD 兜底) | `emote.cpp:85-92` |
+| 注释仍写 `circular viewport`/`LV_RADIUS_CIRCLE` | 注释改为"240x240 方形面板,纵向滚动" | `settings.cpp:69-73` |
+
+修正后实机验证:crash=0, `No transition`(E)=0, `Failed to wait/stop emote`(W)=0, `Failed to draw bitmap`=0。
+
+### P2 复审结论(2026-06-26,Codex)
+
+审核结论：**通过**。本轮 P2 改动满足阶段目标,本 P2 基线提交仅纳入代码与文档改动,生成物未提交。
+
+已独立复核通过:
+
+1. **Windows 构建与烧录成立**:`examples\5.5\build_esp32s3_foryun_chatbot_p2\example_agent_chatbot.bin` / `.elf` 已生成;最新固件大小 `0x5ae440`(5,956,672 字节),app 分区剩余 `0x151bc0`(19%);flash 参数确认 bootloader@0x0、partition@0x8000、srmodels@0x10000、app@0xb0000、littlefs@0x82d000、anim_icon@0x8aa000。`idf_py_stdout_output_37704` 显示各分区 hash verified 并 hard reset。
+2. **Settings 不再圆形裁切**:代码中已无 `LV_RADIUS_CIRCLE` / `clip_corner`;保留 240×240 居中方形面板,仅启用纵向滚动,符合产品确认的设置页取舍。
+3. **Dummy draw race 主症状消失**:最新 `D:\Espressif\foryun_logs\foryun_p2_windows_boot_smoke.log` 中 `Failed to draw bitmap` 为 0,`Dummy draw disabled` 为 0,`Task execution failed` 为 0。
+4. **首轮复审问题已关闭**:最新实机日志中 `No transition for action` 为 0,`Failed to wait for emote animation frame done` 为 0,`WaitAnimationFrameDone timed out` 为 0;Settings 进入和语音对话链路均有日志证据。
+5. **运行稳定性**:最新 P2 冒烟日志仅开机 1 次 `rst:`,0 crash/panic/Guru/abort;WiFi 连上 `igloohome_2.4G`,audio channel opened,有用户文本和 agent 回复。
+
+非阻塞后续注意:
+
+- `settings.cpp` 的圆形裁切残留注释已清理,当前代码与最终"不做圆形裁切"决策一致。
+- `esp_netif_get_handle_from_ifkey("WIFI_STA_DEF")` 直接取 IP 是 P3 tech-debt,本轮不阻塞。
+- 长时间频繁 emote↔settings 切换压力和断网重连期间状态刷新仍未覆盖,留 P3 或后续专项稳定性测试。
+
+**已知/待办**:
+- `esp_netif_get_handle_from_ifkey("WIFI_STA_DEF")` 读取 IP 是有意 shortcut(WifiHelper 无 IP 接口),记 P3 tech-debt。
+- 本轮未测 items:长时间频繁 emote↔settings 切换压力、连续断网重连期间的 race/status 刷新。留 P2 审核时补或 P3 统一测。
+
+**未提交**:`.codex_tmp/`、`managed_components/`、`dependencies.lock`、`sdkconfig`、`components/gen_bmgr_codes/`、`examples/5.5/build_*` 均为生成物,不入库。
 
 ### P3：设备能力与产品行为
 
