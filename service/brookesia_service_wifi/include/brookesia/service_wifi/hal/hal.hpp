@@ -187,6 +187,7 @@ private:
         return BROOKESIA_SERVICE_WIFI_HAL_CONNECT_RETRIES_MAX;
     }
     void stop_connect_task();
+    void stop_auto_reconnect_task();
 
     bool is_initialized_ = false;
     bool is_running_ = false;
@@ -210,6 +211,7 @@ private:
     ConnectApInfo last_connected_ap_info_{};
     std::list<ConnectApInfo> connected_ap_info_list_;
     lib_utils::TaskScheduler::TaskId wifi_started_connect_task_ = 0;
+    lib_utils::TaskScheduler::TaskId wifi_auto_reconnect_task_ = 0;
     uint8_t connect_retries_ = 0;
 
     bool is_scanning_ = false;

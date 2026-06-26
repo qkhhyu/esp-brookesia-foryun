@@ -309,7 +309,7 @@ bool SoftAp::stop_softap_provision()
     /* Restore auto connect */
     auto hal = static_cast<Hal *>(hal_);
     BROOKESIA_CHECK_NULL_RETURN(hal, false, "Invalid Hal pointer");
-    hal->set_disable_auto_connect(true);
+    hal->set_disable_auto_connect(false);
 
     /* Clean up provision servers and stop SoftAP */
     cleanup_provision_servers();

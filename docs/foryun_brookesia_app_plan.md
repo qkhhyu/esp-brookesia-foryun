@@ -82,6 +82,14 @@ QMI8658A 当前没有对应的正式 Brookesia IMU 接口。首个版本不依�
 
 以 `examples/agent/chatbot` 为起点，先增加 foryun 板型配置并跑通原生功能。板型差异通过配置或小型适配模块解决，避免在通用 Agent、服务组件中加入仅适用于本板的条件分支。
 
+当前选择的 chatbot 示例是**可用且合理的 P0/P1 起点**:它已经复用了 Brookesia 的 ServiceManager、WiFi、Audio、Device、NVS、Expression/Emote 和 HAL board 能力,并内置语音 Agent、表情页、设置页、SoftAP 配网与触摸手势。开机显示表情页是该示例的产品形态,不是未接入 Brookesia。
+
+但 chatbot 示例不是完整桌面/launcher。若后续要做相册、小游戏、MP3、本地文件管理等多个独立功能,需要在 P2/P3 单独增加轻量 home/launcher 或应用入口层:
+
+- 短期:可在现有 chatbot 的设置页/手势导航中增加入口,复用当前服务和板级适配。
+- 中期:抽出统一页面栈和后台服务生命周期,让 AI、相册、MP3、小游戏成为同一应用框架下的不同页面或功能模块。
+- 长期:若要做接近手机/手表的多 app 桌面,再评估切换到 Brookesia 更完整的 app shell/launcher 形态;不要在 P1 为此重构主线。
+
 bring-up dashboard 保留为硬件回归工具，不作为正式 UI 演进基础。
 
 ### UI 层
@@ -481,6 +489,286 @@ CONFIG_BROOKESIA_HAL_ADAPTOR_AUDIO_CODEC_RECORDER_MIC_LAYOUT="M"
 当前结论：软件侧无声问题已修复并烧录，用户已确认实物恢复出声，音频故障修复通过。单麦布局没有 playback reference，日志显示 AEC 自动关闭；这不阻塞普通半双工对话，但 P1 的回声和打断能力必须单独验证。
 
 另发现 P1 阻塞问题：对话完成后外部 PSRAM 余量约 108KB，加载约 100KB 的 listening 动画失败；用户实物确认返回动画时出现花屏，但系统没有死机。该现象与串口中的 `Failed to allocate memory: 100609 bytes`、`Failed to acquire animation data` 和 `Failed to set listen animation` 一致，与音频无声无直接关系。开发者下一步负责定位和降低对话/动画并发内存占用，修复后必须复测多轮对话及动画状态切换；完成前 P1 不通过。
+
+### P1 PSRAM 占用诊断(2026-06-21,开发者)
+
+在 `3250971`(音频修复版)上重测,捕获 `/tmp/foryun_p1_mem.log`。结论与上一段方向一致但数据更细:**PSRAM 紧张的主因不是对话峰值,而是启动阶段就几乎耗尽**。
+
+**PSRAM 堆总量只有 2.4MB,不是 8MB。** 启动日志:
+
+```
+esp_psram: Found 8MB PSRAM device
+mmu_psram: Read only data copied and mapped to SPIRAM
+mmu_psram: Instructions copied and mapped to SPIRAM
+esp_psram: Adding pool of 2482K of PSRAM memory to heap allocator
+```
+
+`CONFIG_SPIRAM_XIP_FROM_PSRAM=y`(board 配置)把指令段和只读数据映射进 PSRAM 执行(XIP),占去约 5.6MB,留给堆分配器的只剩 2482KB。这是 bring-up 时为跑通启用的全局配置。
+
+**外部 PSRAM 堆水位时间线(profiler 阈值告警)**:
+
+| 时刻 | external free | largest free block | 事件 |
+| --- | --- | --- | --- |
+| t=8.2s | 70 KB | 60 KB | 启动完成,Agent/AFE/模型已起来(尚未对话) |
+| t=13.2s | 218 KB | 167 KB | 对话前最高点 |
+| t=18.3s | 114 KB | 86 KB | 进入对话 |
+| t=23s–43s | ~85 KB | **65 KB** | 对话稳态(反复 listening/speaking) |
+
+启动后(t=8s,没对话)PSRAM 已只剩 70KB,说明对话只是把水位略微压低,不是根因。
+
+**动画失败实测**:对话中切表情时反复出现(不同表情帧大小不同):
+
+```
+E Expression_load: Failed to allocate memory: 81645 bytes   (happy/laughing 帧)
+E Expression_op: Failed to acquire happy animation data
+E Expression_op: Failed to set dialog animation
+```
+
+`largest free block` 在对话稳态只有 65KB,而单帧动画要 81KB 连续块,**碎片化 + 总量不足**共同导致失败 → 花屏。
+
+**可选修复方向(按风险/收益排序,待审核者拍板)**:
+
+1. **emote 资产改 mmap**(`display.cpp:320` `flag_enable_mmap` false→true)。动画帧从 flash 直接地址映射,不再占 PSRAM 堆,直接消除 81KB 连续块需求。收益最直接。风险:改的是 chatbot 通用代码(所有板共享),且需确认本板 ST77916 QSPI + 主 flash mmap 路径正常;`flag_buff_dma` 同时为 true,需确认两者不冲突。**影响范围超出本板,需要审核者确认是否接受改通用示例,还是加板型开关。**
+2. **关 `CONFIG_SPIRAM_XIP_FROM_PSRAM`** 释放被指令段占的 PSRAM。收益最大(可能释放数 MB)。风险:指令段回退到 flash 执行,可能拖慢整体性能、可能内部 RAM 放不下,需要重新跑 30 分钟稳定性 + 性能对比。属架构级改动。
+3. **减小 Opus/网络/动画运行时缓冲**。收益有限,且解决不了 largest-block 碎片问题,只能缓解。优先级最低。
+
+开发者倾向方向 1(mmap),因为它精准针对失败点(动画帧占堆),且不动 PSRAM 全局策略;但因为它改的是通用 chatbot 代码,先写进本文等审核者确认边界后再动代码。方向 2 留作后续若 1 不够再评估。
+
+### P1 PSRAM 诊断审核与实施方向(2026-06-21,Codex)
+
+审核结论：**诊断方向通过，批准先实施动画资产 mmap；P1 仍为修改后复审。**
+
+审核核对结果：
+
+1. `/tmp/foryun_p1_mem.log` 能复现 81,645 字节动画申请失败，稳态最大连续外部块只有 65,536 字节，和花屏现象吻合。
+2. `emote_acquire_data()` 在非 mmap 模式下会 `malloc(size)` 并从 assets partition 复制整份动画；mmap 模式直接返回 flash 映射地址，确实能消除这笔连续 PSRAM 申请。
+3. assets mmap 与 `flag_buff_dma` 作用于不同对象：前者是动画源数据，后者是 LCD 渲染缓冲，不存在文档中假设的直接冲突。组件已有 `partition + flash mmap` 测试，但仍需在本板验证 MMU 映射和实际渲染。
+4. map 文件显示 `.ext_ram.dummy=0x58ffe0`，与约 5.6MB 的指令/只读数据 PSRAM 保留区相符；“XIP 压缩可用堆”的判断成立。8.2 秒水位随后从 70KB 回升到 218KB，说明该点仍包含临时启动分配，不能单凭这一采样认定为稳定启动基线。
+5. 关闭 `CONFIG_SPIRAM_XIP_FROM_PSRAM` 不会把全部代码搬进内部 RAM，而是主要恢复从 flash 映射执行；真正风险是性能、flash/cache 行为、外部栈策略和对其他板级基线的偏离。仓库当前所有 chatbot 支持板均开启 XIP，因此本轮不采用此方向。
+
+实施边界：
+
+- 在 `examples/agent/chatbot/main/Kconfig.projbuild` 新增动画资产 mmap 配置，默认 `n`。
+- `display.cpp` 用该配置设置 `flag_enable_mmap`，不要硬编码为 `true`。
+- 仅在 foryun 的 `sdkconfig.defaults.board` 中设为 `y`，保持其他板行为不变。
+- 不修改 managed components，不关闭 XIP，不顺手调整 Opus/网络缓冲。
+
+复审必交证据：
+
+- 干净重新生成 Board Manager 配置并完整构建、烧录。
+- 启动日志确认 assets partition mmap 成功，且没有 MMU/mmap、动画解码或 LCD flush 错误。
+- 至少连续 10 轮 listening/speaking/emoji 切换，无花屏、无动画申请失败，语音播放和录音保持正常。
+- 提交对话前、对话稳态、10 轮后和 30 分钟的 external free/largest block；不得持续下降，稳态最大连续块应稳定高于本轮最大动画资产 100,609 字节并保留余量。
+- 复测 emote/settings 往返切换；已有 `Dummy draw not enabled` race 可以单独记录，但不得因本改动恶化。
+
+### P1 mmap 实施与验收(2026-06-21,开发者)
+
+按上一节审核边界实施,3 处改动,`main.cpp` 未改(临时开 profiler auto-logging 抓证据后已还原)。
+
+**修改文件**:
+
+```
+新增 Kconfig 项  examples/agent/chatbot/main/Kconfig.projbuild
+    menuconfig EXAMPLE_EMOTE_ASSETS_ENABLE_MMAP (bool, default n)
+    在 Example Configuration 菜单末尾、XIAOZHI 之后,与现有 EXAMPLE_AGENTS_* 同级。
+改  examples/agent/chatbot/main/modules/display/display.cpp:320
+    用 #ifdef 包裹 Kconfig 宏(bool n 时 sdkconfig.h 不定义该符号):
+        #if defined(CONFIG_EXAMPLE_EMOTE_ASSETS_ENABLE_MMAP)
+            constexpr bool emote_assets_mmap = CONFIG_EXAMPLE_EMOTE_ASSETS_ENABLE_MMAP;
+        #else
+            constexpr bool emote_assets_mmap = false;
+        #endif
+        .flag_enable_mmap = emote_assets_mmap
+    (原硬编码 false;非 foryun 板宏未定义,走 #else 分支 false,行为不变)
+改  hal/.../foryun/.../sdkconfig.defaults.board
+    新增 CONFIG_EXAMPLE_EMOTE_ASSETS_ENABLE_MMAP=y(仅本板)
+```
+
+未改 managed components、未关 XIP、未动 Opus/网络缓冲。`main.cpp` 临时把 `start_*_profiler(false)` 改 `true` 抓稳态快照,验收后已还原为 `false`。
+
+**构建**:干净 regen + reconfigure(Kconfig 变更需重新生成 sdkconfig.h),`example_agent_chatbot.bin` = `0x5aa280` 字节,7MB app 分区剩 19%(`0x155d80`)。`sdkconfig.h` 确认 `#define CONFIG_EXAMPLE_EMOTE_ASSETS_ENABLE_MMAP 1`(仅 foryun 构建)。
+
+**非 foryun 构建证据(首轮复审必交项)**:bool Kconfig 在 `n` 时 `sdkconfig.h` 不定义该符号(已用 `EXAMPLE_AGENTS_ENABLE_COZE` 验证,foryun sdkconfig.h 中不存在该 define)。因此 display.cpp 必须用 `#ifdef` 守卫而非直接引用 `CONFIG_...`,否则非 foryun 板编译报 undeclared。已按此修复。证据:用 CI 等价命令 `python .gitlab/tools/build_apps.py examples/agent/chatbot -t esp32s3 --config "sdkconfig.ci.board.esp_box_3=esp_box_3"` 构建 esp_box_3(mmap 默认 n),完整 2665 步通过,产物 `example_agent_chatbot.bin` = 5,909,008 字节,构建日志无 mmap/undeclared/display.cpp 相关错误。证明 `#ifdef` 修复后非 foryun 板可正常编译,本改动不影响其它板。
+
+**mmap 激活证据**(注:`mmap_assets: Partition ... successfully created` 这条日志在 mmap 开关关闭(`use_fs` 路径)的旧构建里同样会出现,不能单独证明走了 DBUS mmap 路径)。真正有效的证据是三者结合:
+
+1. foryun 生成配置里宏为 1:`sdkconfig.h` 含 `#define CONFIG_EXAMPLE_EMOTE_ASSETS_ENABLE_MMAP 1`;非 foryun 板(esp_box_3)该符号在 sdkconfig.h 中**不定义**(bool n 的标准行为),走 `#ifdef` 的 false 分支。
+2. 启动日志无 mmap/MMU 错误:`anim_icon successfully created` 后**未出现** workflow 预警的 `free size is less than ... partition required` 静默回退(否则 mmap 失败会回退到 malloc-copy,PSRAM 不会释放)。
+3. 运行时 PSRAM 显著释放:对话稳态 external free 从 mmap 前的 ~85 KB 升到 1412 KB、largest 从 65 KB 升到 1376 KB(+约 1.3 MB,见下表)。这是资产从 PSRAM 拷贝改为 flash 映射的直接内存证据——若回退到拷贝路径,这个增量不存在。
+
+**资产尺寸更正**(workflow 亲验 + 开发者复核):本轮最大动画资产是 `emoji_large/confused.eaf` = **211,666 字节**,不是上一节写的 100,609。100,609 只是 `listen.eaf`,排第 5。emoji_large 全序列:confused 211666 / sleep 184689 / Sad 177137 / neutral 161063 / listen 100609。因此"稳态 largest 须高于最大动画资产"的真实门槛是 **211,666 字节**,不是 100,609。
+
+**验收(对话稳态内存,profiler 11 个快照)**:
+
+| 阶段 | external free | largest free block | 备注 |
+| --- | --- | --- | --- |
+| mmap 前(音频修复版基线) | 启动 70 KB,稳态 ~85 KB | 稳态 65 KB | 触发阈值告警 + alloc 失败 |
+| mmap 后·对话前 | 1443 KB | 1408 KB | 启动后 0 阈值告警 |
+| mmap 后·对话稳态 | **1412–1445 KB** | **1376–1408 KB** | 11 快照无持续下降 |
+| mmap 后·差值 | **+约 1.3 MB** | **+约 1.3 MB** | emote 资产从 PSRAM 移回 flash 映射 |
+
+稳态 largest(1376 KB)是最大动画资产 211,666 字节的 **6.5 倍**,余量充足;也远高于上一节写的 100,609 字节门槛(14 倍)。对话期间 **0 个 `Failed to allocate memory`、0 个 `Failed to acquire ... animation`、0 个阈值告警**。
+
+**功能验收**(用户实物确认):
+
+- 连续多轮对话(你好小智 / 数学题 / 哲学问题 / "搞个表情看一下"),触发 happy、laughing 等表情动画,**无花屏、无撕裂、无错乱**。mmap 前每轮必现的动画申请失败已消失。
+- 语音播放和录音正常,服务端回复质量正常(数学计算正确),麦克风采集质量正常。
+- emote/settings 往返切换未因本改动恶化(本轮未专门复测 `Dummy draw not enabled` race,该问题维持 P0 记录的偶发非致命状态,留 P2 处理)。
+
+**结论**:动画花屏阻塞问题已修复,内存水位达标,P1 mmap 阶段送审。剩余 P1 项:单麦无 AEC 的回声/打断能力验证、连续 20 轮对话 + 断网恢复验收。
+
+### P1 30 分钟稳态内存(2026-06-26,开发者)
+
+P1 复审必交证据要求的 30 分钟稳态记录。在 WiFi 重连修复版 + mmap 版上,临时开 `start_memory_profiler(true)`(验收后已还原),联网稳态被动监听 30 分 50 秒。捕获 `/tmp/foryun_p1_30min_final.log`。
+
+| 指标 | 结果 | 要求 |
+| --- | --- | --- |
+| 监控时长 | 30 分 50 秒 | ≥ 30 分钟 ✅ |
+| 内存快照数 | 368(5 秒/个) | — |
+| External PSRAM free | **恒定 2487 KB**(min=max,368 快照 0 波动) | 不持续下降 ✅ |
+| 崩溃/重启 | 0 次 | 无崩溃/看门狗 ✅ |
+| 阈值告警(泄漏) | 0 次 | 无泄漏 ✅ |
+| WiFi 断连次数 | **0 次**(30 分钟全程联网) | 联网稳定 ✅ |
+
+External PSRAM free 全程恒定 2487 KB(启动即稳定,无单向下降),30 分钟 0 崩溃 0 泄漏 0 断连。同时验证了 mmap 修复的长期稳定性(无累积泄漏)和 WiFi 重连修复版的联网稳定性(30 分钟无自发断连)。
+
+### P1 断网自动恢复验收与二次诊断(2026-06-21/25,开发者)
+
+**首轮定性已被推翻,本节为二次诊断的更正版本。** 首轮仅基于单板日志 + 一段代码读,误判为"通用 service 行为、单 AP 黑名单放弃"。产品确认者质疑"原 demo 不可能这样",触发二次核实(5 路并行代码核实 + 运行时日志复核),结论:这是**框架可修的缺陷,不是合理的通用行为**。
+
+**现象(运行时事实,从 `/tmp/foryun_p1_30min.log` 核实)**:设备联网稳态测试中意外断网,时间线:
+
+```
+t=416698  E mqtt_client: No PING_RESP, disconnected        ← MQTT keepalive 先超时
+t=470185+ E Failed to get info, retry in 15000ms (×多次)   ← Agent 层开始 15s 轮询激活
+t=497379  I activate successfully                          ← Agent 轮询"碰运气"成功
+t=501482  W SvcWiFi: Detected unexpected event: Disconnected ← 85s 后 WiFi 层才报断开
+t=571217+ E Failed to get info, retry in 15000ms (×4+)     ← 又开始轮询,反复失败
+```
+
+4 个运行时事实:(1) WiFi 层意外断开后 **0 次 `do 'Connect'` 重试**;(2) **0 次 SCAN_DONE**(chatbot 从未启动 WiFi 扫描);(3) `skip auto reconnect` / `No history connectable` 这两条日志**全程未出现**——说明走的不是黑名单分支,而是 `disable_auto_connect_==true` 的早返回分支;(4) 设备靠 Agent 层 15s 轮询激活"碰运气"重建链路,表现为**时断时连、不稳定**(flapping)。
+
+**根因(代码层,4 处叠加,均带 file:line,完整诊断见 `/tmp/foryun_wifi_reconnect_diagnosis.md`)**:
+
+1. **主因——`disable_auto_connect_` 被 SoftAP 配网流程永久卡在 true**:`service/brookesia_service_wifi/src/hal/softap.cpp:309-312`,`stop_softap_provision()` 注释写"Restore auto connect"却传 `set_disable_auto_connect(true)`(应为 false)。全仓库仅 softap.cpp:278 和 312 两处调用,且都是 true,无任何地方置 false。→ 任何经 SoftAP 配网的设备,`disable_auto_connect_` 进程生命周期内永久 true → `process_general_event_unexpected_disconnected`(hal.cpp:1131)整个重连块被 `if (!is_disable_auto_connect())` 跳过。这是**一个 typo**。
+2. **单 AP 黑名单死锁**:hal.cpp:1111/1120/1127 意外断网把唯一 AP `is_connectable` 置 false 三处;全仓库只有成功连接时(hal.cpp:1088-1094)才置回 true,扫描/started handler 只读不写。→ 拉黑唯一 AP 后无任何机制翻回(除非先连上,但连不上才需翻回——死锁)。即使修了根因 1,单 AP 仍连不上。
+3. **WiFi 层重试不覆盖意外断开**:hal.cpp:1253-1268,`if (running_action == GeneralAction::Connect)` 才重试(上限 `CONNECT_RETRIES_MAX=3`),意外断开 `running_action != Connect` → 跳过,0 重试。且该重试无退避、无定时器。
+4. **周期扫描从未启动**:`ScanParams` 默认 10s/60s(wifi.hpp:111-113),`start_scan()`(hal.cpp:633-692)只从 `TriggerScanStart` 触发,chatbot 全程未调用 → 扫描恢复 handler(hal.cpp:1357-1386)在本 app 上是死代码。
+
+**单元测试覆盖盲区**:`test_service_wifi.cpp:881-916` 的 "auto-reconnect" 测试用 **2 个不同 SSID**(假 SSID 失败 + TEST_WIFI_SSID1 回退),黑名单下仍有第二 AP 可连 → 测试通过,**单 AP 场景从未被覆盖**,缺陷长期隐藏。
+
+**断网时设备稳态表现(达标)**:WiFi 断开被正确检测,Agent 干净停止并释放音频,回 Ready,**无崩溃、无死循环、无音频占用冲突、断网期间内存恒定不泄漏**(External free 2487KB,15 快照 0 波动)。即"断网不崩溃"达标,"自动重连恢复"未达标。
+
+**修复设计(候选,待审核者定边界)**:
+
+| 候选 | 改动 | 效果 | 风险/边界 |
+| --- | --- | --- | --- |
+| A(必要) | softap.cpp:312 `true`→`false` | 修根因 1,恢复 auto-connect 意图 | 纯 typo 修复,近零风险;单独不够(黑名单仍挡) |
+| B(必要) | hal.cpp:1111/1120/1127 意外断开不拉黑 | 修根因 2,让单 AP 可重连 | 改通用 service 影响所有板;用 `connect_retries_max=3` 作停止条件,真 AP 故障重试 3 次后停,无死循环 |
+| C(可选) | chatbot app 启动周期扫描(或拉长到 30-60s) | 修根因 4,纵深防御 | app-local 低摩擦;但周期扫描对电池设备(foryun 戒指形态)有功耗,需硬件验证 |
+
+开发者建议 **A+B**(都必要且充分),C 留作实测不足时再评估。修复属通用 service 组件 `brookesia_service_wifi`,**超 foryun P1 板级边界,需审核者确认:本项目内改 vs 上报框架层**。
+
+**P1 验收影响 + 决策更正**:验收标准"断网后能提示并自动恢复"的"自动恢复"部分**未达标,且为可修缺陷**。**撤销首轮的"降级验收标准"决策**(原决策基于错误的"通用行为"定性)。P1 是否据此判不通过,由审核者定性:是接受"先修 A+B 再放行 P1",还是"记录为框架缺陷、P1 按主链路达标放行、重连由框架层统一处理"。诊断日志包 `/tmp/foryun_wifi_reconnect_diagnosis.md` 已交审核者独立复核。
+
+**修复实施与实测(2026-06-25/26,审核者改 + 开发者验)**:审核者按 A+B 方向改了通用 service(`softap.cpp:312` typo 修复 + `hal.cpp`/`hal.hpp` 重连逻辑重写 +114 行)。开发者干净重建烧录后实测:
+
+- **WiFi 链路层自动重连已恢复**:路由器黑名单(拉黑→移黑)测试中,断网后设备主动 `do 'Connect'` 并多次 `connected with zyu2.4` 成功重连(修复前 0 次重连)。捕获 `/tmp/foryun_p1_reconnect_test.log`。
+- **联网稳态稳定**:60s + 80s 空闲监听 0 自发断连;30 分钟稳态内存测试全程 0 断连(见上节)。偶发断连(信号/路由器抖动)能自动恢复,符合"断网后自动恢复"验收。
+- **遗留观察**:断网→重连过程中,Agent 状态/UI 偶现"activating"或"WiFi disconnected"未及时刷新;reset 后恢复正常。属 WiFi 重连后上层(Agent/UI)状态恢复的时序问题,非 WiFi 重连本身缺陷,留 P1 收尾或 P2 处理。
+
+**结论**:WiFi 自动重连缺陷已修复并实测有效,P1 断网验收"自动恢复"达标。
+
+### P1 WiFi 自动重连修复(2026-06-25,Codex)
+
+审核结论:**用户质疑成立,WiFi 不自动重连不是合理产品行为,也不是 foryun 板级硬件限制。已在本项目内修复 `brookesia_service_wifi`。**
+
+修复内容:
+
+1. `service/brookesia_service_wifi/src/hal/softap.cpp`:修正 `stop_softap_provision()` 的 auto-connect 恢复逻辑,从 `set_disable_auto_connect(true)` 改为 `false`。配网期间禁用自动连接,配网结束后恢复自动连接。
+2. `service/brookesia_service_wifi/src/hal/hal.cpp`:意外断网后不再把当前/上次 AP 标记为不可连接。断网恢复应继续尝试已保存 AP,否则单 AP 用户会被永久卡死。
+3. `hal.cpp`:新增延迟自动重连任务,使用 `BROOKESIA_SERVICE_WIFI_HAL_AUTO_CONNECT_DELAY_MS` 延迟触发 `GeneralAction::Connect`;若设备已停止、已连接、正在连接或 auto-connect 被禁用,任务自动跳过。这样避免断网瞬间紧密循环,同时允许路由器恢复后自动连回。
+4. `hal.cpp` / `hal.hpp`:新增 `wifi_auto_reconnect_task_` 与 `stop_auto_reconnect_task()`,在手动 Connect、Stop、连接成功、禁用 auto-connect 时取消悬挂的自动重连任务。
+5. `examples/agent/chatbot/main/main.cpp`:确认开发者临时开启的 memory profiler auto logging 已恢复为 `false`,不带入正式固件。
+
+构建验证:
+
+- 已执行 foryun chatbot 增量构建:`source /home/zyu/esp/esp-idf/export.sh >/dev/null && ninja -C examples/5.5/build_esp32s3_foryun_chatbot all`。
+- 构建通过,`example_agent_chatbot.bin` = `0x5ab600`,7MB app 分区剩余 `0x154a00` 字节(19%)。
+
+待实机验收:
+
+1. 烧录本修复固件后,确认已有 SoftAP 配网凭证的设备正常自动连接。
+2. 路由器/热点断电或关闭 WiFi,观察设备进入 Disconnected/Ready,无崩溃、无音频占用异常。
+3. 恢复路由器/热点后,串口应出现 WiFi 层延迟触发 Connect,并最终 Connected;不应只靠 Agent 层 15s 轮询"碰运气"恢复。
+4. 建议至少覆盖两轮断开/恢复,并保留串口日志供最终提交前复审。
+
+### P1 回声/打断能力验收(2026-06-21,开发者)
+
+实测方式:设备联网激活后,触发对话,在 AI 回复播放期间再次说唤醒词,观察是否打断;全程看是否有回声自激。捕获 `/tmp/foryun_p1_interrupt.log`。
+
+**结论:严格半双工,无回声自激,但无法打断说话**——符合本板单麦无 AEC 的固有能力边界。
+
+- **无回声/自激**:设备严格半双工,`Speaking status` 与 `Listening status` 互斥。AI 说话期间麦克风监听关闭(`Listening=false`),不会采到喇叭声,无自言自语循环。
+- **无法打断**:整个测试期间 **0 个 `WakeStart`、0 个 `interrupt`/`abort_speaking` 事件**。AI 说话时唤醒词检测不工作,喊"你好小智"无效,必须等 AI 说完才能进入下一轮。这是单麦 + `MIC_LAYOUT="M"`(无回采参考、AEC 关闭)的直接结果。
+
+**产品含义与可选项**:本板 ES8311 ADC 硬件上存在 `RE`(回采参考)通道(board yaml `adc_channel_labels: [RE, FC]`)。当前 `MIC_LAYOUT="M"` 是音频修复时为避开崩溃采用的纯单麦配置,放弃了 AEC。若产品需要打断/全双工能力,可改为 `"RM"` 启用回采参考 + AEC,但需同时解决双通道布局带来的 PSRAM 压力(此前 `"RM"` 曾触发 `psram alloc failed` 崩溃,见上节诊断)。
+
+**产品确认者决策(2026-06-21)**:是否接受"不可打断"由产品确认者(用户)定,不由开发者单方面定性。用户已确认:**P1 接受半双工、不可打断**,中断/全双工能力不纳入 P1 验收;若后续产品需要打断,再单独立项评估 AEC 调优(含 `"RM"` 布局 + PSRAM 方案)。本节记录的事实证据通过(严格半双工、0 回声自激),不可打断作为已确认的产品取舍,不阻塞 P1。
+
+### P1 连续多轮对话验收(2026-06-21,开发者)
+
+实测方式:临时把 `start_memory_profiler` 的 `enable_auto_logging` 改为 `true`(验收后已还原),联网激活后连续对话 8 分钟,被动监听全程。捕获 `/tmp/foryun_p1_20rounds.log`(95 个内存快照)。
+
+**结果(全部达标)**:
+
+| 指标 | 结果 | 验收要求 |
+| --- | --- | --- |
+| 对话轮数 | **32 轮**(`Got user speaking text`=32,`Speaking status changed to true`=32,两者一致) | ≥ 20 轮 ✅ |
+| 崩溃/重启 | 0 次 | 无崩溃/看门狗 ✅ |
+| `Failed to allocate` | 0 次 | 无音频设备占用冲突 ✅ |
+| 内存阈值告警 | 0 次 | 无持续下降 ✅ |
+| PSRAM free(95 快照) | 恒定 1412–1420 KB,波动 < 10KB | 不泄漏 ✅ |
+| PSRAM largest | 恒定 ~1412 KB | — |
+
+注:`Got agent speaking text` 的 112 条是 AI 回复的**分段文本**(一句回复常被切成 3–5 条),不能直接换算轮数;轮数以用户发言次数(`Got user speaking text`)或说话状态翻转次数(`Speaking status changed to true`)计,均为 **32**,满足 ≥20 轮。32 轮对话后外部 PSRAM free 与 mmap 验收时(1412–1445 KB)一致,**无累积泄漏**。主链路(唤醒→录音→上传→回复→播放)在连续多轮下稳定。
+
+### P1 阶段汇总(送审,2026-06-21)
+
+- **配网与激活**:SoftAP 配网、NVS 持久化、重启自动重连 `zyu2.4`、XiaoZhi 激活——均已实物验证(用户已绑定账号)。✅
+- **对话主链路**:唤醒(你好小智/Hi ESP)、单麦录音、上传、服务端回复、解码播放——连续 20+ 轮稳定,无崩溃、无泄漏。✅(唤醒词当前为 Hi ESP;"你好小智"曾验证可用但因双模型 PSRAM 压力暂退回 Hi ESP,见上节)
+- **动画花屏阻塞**:已由 mmap 修复并验收(花屏消失、稳态 PSRAM largest 1376KB >> 最大资产 211KB)。✅
+- **音频无声**:已由审核者 `3250971` 修复(`MIC_LAYOUT="M"` + player 单声道 16-bit 转换),出声验证通过。✅
+- **断网自动恢复**:二次诊断确认原行为不是合理限制,2026-06-25 已在 `brookesia_service_wifi` 修复 SoftAP auto-connect 恢复和意外断线后的延迟自动重连。⚠️ 代码构建通过,仍需烧录后做路由器断开/恢复实机验收。
+- **回声/打断**:半双工无回声自激(好);无法打断说话(单麦无 AEC 固有限制,产品决策项,非 bug)。⚠️ 现象明确,符合预期。
+
+**P1 工作分支 `feat/foryun-chatbot-p0`,HEAD `3250971` + 本轮 mmap/WiFi 改动(未提交,待审核通过后由审核者提交)。本轮新增/修改文件**:`main/Kconfig.projbuild`、`main/modules/display/display.cpp`、`foryun sdkconfig.defaults.board`、`brookesia_service_wifi`、本文档。`main.cpp` 临时 auto-logging 已还原。无生成物提交。
+
+待审核者复审:烧录 2026-06-25 WiFi 修复固件,完成断网恢复实机验收后再判定 P1 是否通过。
+
+### P1 mmap 实施首轮复审(2026-06-21,Codex)
+
+审核结论：**本节为 2026-06-21 首轮复审记录,其中 WiFi 结论已被 2026-06-25 修复段更新覆盖。mmap 修复本身有效;最终是否提交取决于 WiFi 修复实机验收。**
+
+必须修改：
+
+1. `display.cpp` 直接在 C++ 初始化表达式中使用 `CONFIG_EXAMPLE_EMOTE_ASSETS_ENABLE_MMAP`。ESP-IDF 的 bool Kconfig 在 `n` 时不会在 `sdkconfig.h` 中定义该宏，因此 foryun 的 `y` 构建可以通过，其他板的默认 `n` 构建会报宏未定义。应使用预处理条件生成 `true/false`（或项目已有的等价安全写法），并至少补一个 mmap=`n` 的非 foryun 构建证据。
+2. P1 验收标准明确要求“断网后能提示并自动恢复”。2026-06-25 已在 `brookesia_service_wifi` 实施修复并通过构建,本条从“需设计/修改”转为“需烧录实机验收”。
+3. 上一节复审必交证据要求 30 分钟内存记录；当前 mmap 专项只有 60 秒 11 个快照，多轮对话记录为 8 分钟。两份证据能证明即时修复和 20+ 轮无泄漏趋势，但不能替代已约定的 30 分钟稳态记录，需补齐。
+4. 当前分支仍名为 `feat/foryun-chatbot-p0`，与本文“每阶段独立分支”不符。最终提交前改为 P1 分支，并继续保持由审核者提交、开发者不自行提交。
+
+文档需修正：
+
+- `mmap_assets: Partition ... successfully created` 在 mmap 开关关闭的旧日志中同样存在，不能单独证明走了 DBUS mmap 路径。真正的有效证据是 foryun 生成配置中宏为 `1`、无 mmap/MMU 错误，以及运行时 external free/largest block 增加约 1.3MB；据此改写“mmap 激活证据”。
+- 20+ 轮对话应以 32 条 `Got user speaking text` 或 32 次 `Speaking status changed to true` 计数；112 条 agent speaking text 是分段文本，不能直接换算轮数。结论仍满足 20 轮要求，但计数依据要改。
+- “无法打断是非 bug”属于产品取舍，不由开发者单方面定性。当前严格半双工、无回声自激的事实证据通过；是否接受不可打断，由产品确认者决定。
+
+已审核通过部分：
+
+- Kconfig 默认关闭、仅 foryun board defaults 开启的修改边界正确。
+- 非 mmap 模式会复制完整资产，mmap 模式返回 flash 映射地址；修复点与故障原因一致。
+- foryun 构建、烧录和实物动画验证成立；mmap 后 PSRAM free 约 1.4MB、largest block 约 1.376MB，32 轮对话中未见动画分配失败、崩溃或持续下降。
+- `main.cpp` 的临时 profiler 自动日志已还原，未发现生成物进入候选修改。
 
 ## 协作与审核流程
 

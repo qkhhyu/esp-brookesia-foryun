@@ -67,6 +67,14 @@ CONFIG_AUDIO_SIMPLE_PLAYER_CH_CVT_DEST=1
 CONFIG_ESP_AUDIO_SIMPLE_PLAYER_BIT_CVT_EN=y
 CONFIG_AUDIO_SIMPLE_PLAYER_BIT_CVT_DEST_16BIT=y
 
+# Emote animation assets: memory-map from flash instead of PSRAM-copied.
+# PSRAM heap on this board is only ~2.4MB (XIP-from-PSRAM reserves 5.6MB of the
+# 8MB). The largest emote frame (confused.eaf, 211,666 B) plus fragmentation made
+# the malloc-copy path fail at runtime ("Failed to allocate memory", garbled anim).
+# mmap removes those per-asset allocations entirely. Default off for all other
+# chatbot boards (see examples/agent/chatbot/main/Kconfig.projbuild).
+CONFIG_EXAMPLE_EMOTE_ASSETS_ENABLE_MMAP=y
+
 # Brookesia:Service:NVS
 CONFIG_NVS_ALLOCATE_CACHE_IN_SPIRAM=y
 

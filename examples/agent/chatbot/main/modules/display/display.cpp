@@ -314,10 +314,18 @@ bool Display::start_expression_emote(int core_id)
 
     // Load emote assets
     {
+        // bool Kconfig symbols are only #defined in sdkconfig.h when set to y; an
+        // unset (default n) build leaves the macro undefined, so guard it and fall
+        // back to false to keep all boards compiling.
+#if defined(CONFIG_EXAMPLE_EMOTE_ASSETS_ENABLE_MMAP)
+        constexpr bool emote_assets_mmap = CONFIG_EXAMPLE_EMOTE_ASSETS_ENABLE_MMAP;
+#else
+        constexpr bool emote_assets_mmap = false;
+#endif
         EmoteHelper::AssetSource source{
             .source = ASSETS_PARTITION_NAME,
             .type = EmoteHelper::AssetSourceType::PartitionLabel,
-            .flag_enable_mmap = false,
+            .flag_enable_mmap = emote_assets_mmap,
         };
         auto result = EmoteHelper::call_function_sync(
                           EmoteHelper::FunctionId::LoadAssetsSource, BROOKESIA_DESCRIBE_TO_JSON(source).as_object(),

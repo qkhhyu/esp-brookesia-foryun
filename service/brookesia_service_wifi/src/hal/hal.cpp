@@ -471,11 +471,13 @@ bool Hal::do_general_action(GeneralAction action, bool is_force)
     // Process special cases before doing the general action
     switch (action) {
     case GeneralAction::Connect:
+        stop_auto_reconnect_task();
         do_scan_stop();
         break;
     case GeneralAction::Stop:
         stop_scan();
         stop_connect_task();
+        stop_auto_reconnect_task();
         if (softap_ != nullptr) {
             softap_->stop_softap();
         }
@@ -729,6 +731,9 @@ void Hal::set_disable_auto_connect(bool disable)
     BROOKESIA_LOGD("Params: disable(%1%)", BROOKESIA_DESCRIBE_TO_STR(disable));
 
     disable_auto_connect_ = disable;
+    if (disable) {
+        stop_auto_reconnect_task();
+    }
 }
 
 GeneralEvent Hal::get_general_action_target_event(GeneralAction action)
@@ -1084,6 +1089,8 @@ bool Hal::process_general_event_connected()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
+    stop_auto_reconnect_task();
+
     auto connecting_ap_info = get_connecting_ap_info();
     if (get_target_connect_ap_info() == connecting_ap_info) {
         BROOKESIA_LOGD("The target connect AP is the same as the connecting AP, mark it as connectable");
@@ -1104,45 +1111,69 @@ bool Hal::process_general_event_unexpected_disconnected()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
-    auto &connecting_ap_info = get_connecting_ap_info();
-
-    // Mark the target AP info as not connectable if it is the same as the connecting AP info
-    if (get_target_connect_ap_info() == connecting_ap_info) {
-        mark_target_connect_ap_info_connectable(false);
+    if (is_disable_auto_connect()) {
+        BROOKESIA_LOGD("Auto connect is disabled, skip reconnect");
+        return true;
     }
 
-    // Mark the last connected AP info as not connectable
-    auto last_connected_ap_info = get_last_connected_ap_info();
-    if ((last_connected_ap_info.ssid == connecting_ap_info.ssid) &&
-            (last_connected_ap_info.password == connecting_ap_info.password) &&
-            (last_connected_ap_info.is_connectable)) {
-        BROOKESIA_LOGD("Mark the last connected AP info as not connectable");
-        last_connected_ap_info.is_connectable = false;
-        Wifi::get_instance().set_data<Wifi::DataType::LastAp>(last_connected_ap_info);
+    ConnectApInfo reconnect_ap_info = get_connecting_ap_info();
+    if (!reconnect_ap_info.is_valid()) {
+        reconnect_ap_info = get_target_connect_ap_info();
     }
+    if (!reconnect_ap_info.is_valid()) {
+        reconnect_ap_info = get_last_connected_ap_info();
+    }
+    if (!reconnect_ap_info.is_valid() && !get_last_connectable_ap_info(reconnect_ap_info)) {
+        BROOKESIA_LOGD("No valid AP found, skip auto reconnect");
+        return true;
+    }
+
+    reconnect_ap_info.is_connectable = true;
+    set_target_connect_ap_info(reconnect_ap_info);
+
+    stop_auto_reconnect_task();
+
+    auto task_scheduler = get_task_scheduler();
+    BROOKESIA_CHECK_NULL_RETURN(task_scheduler, false, "Invalid task scheduler");
+
+    auto delayed_task = [this]() {
+        BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+
+        wifi_auto_reconnect_task_ = 0;
+
+        if (is_disable_auto_connect()) {
+            BROOKESIA_LOGD("Auto connect is disabled, skip reconnect");
+            return;
+        }
+        if (is_general_event_ready(GeneralEvent::Stopped) || is_general_action_running(GeneralAction::Stop) ||
+                is_general_event_ready(GeneralEvent::Connected) || is_general_action_running(GeneralAction::Connect)) {
+            BROOKESIA_LOGD("WiFi is stopped, connected, or connecting, skip reconnect");
+            return;
+        }
+
+        BROOKESIA_LOGD("Trigger delayed auto reconnect");
+        BROOKESIA_CHECK_FALSE_EXIT(
+            Wifi::get_instance().trigger_general_action(GeneralAction::Connect),
+            "Failed to trigger delayed auto reconnect"
+        );
+    };
+    BROOKESIA_CHECK_FALSE_RETURN(
+        task_scheduler->post_delayed(
+            std::move(delayed_task), BROOKESIA_SERVICE_WIFI_HAL_AUTO_CONNECT_DELAY_MS,
+            &wifi_auto_reconnect_task_, Wifi::get_instance().get_state_task_group()
+        ),
+        false, "Post WiFi auto reconnect delayed task failed"
+    );
+
+    BROOKESIA_LOGD(
+        "Auto reconnect delayed task posted successfully, will trigger connect action after delay(%1%) ms",
+        BROOKESIA_SERVICE_WIFI_HAL_AUTO_CONNECT_DELAY_MS
+    );
 
     ConnectApInfo connected_ap_info;
-    if (get_connectable_ap_info_by_ssid(connecting_ap_info.ssid, connected_ap_info)) {
-        BROOKESIA_LOGD("Mark the connected AP(%1%) as not connectable", BROOKESIA_DESCRIBE_TO_STR(connected_ap_info));
-        connected_ap_info.is_connectable = false;
+    if (get_connectable_ap_info_by_ssid(reconnect_ap_info.ssid, connected_ap_info)) {
+        connected_ap_info.is_connectable = true;
         add_connected_ap_info(connected_ap_info);
-    }
-
-    if (!is_disable_auto_connect()) {
-        // Try to connect a history connectable AP
-        ConnectApInfo history_connectable_ap_info;
-        if (get_last_connectable_ap_info(history_connectable_ap_info)) {
-            BROOKESIA_LOGD(
-                "History connectable AP is found: %1%", BROOKESIA_DESCRIBE_TO_STR(history_connectable_ap_info)
-            );
-            set_target_connect_ap_info(history_connectable_ap_info);
-            if (!Wifi::get_instance().trigger_general_action(GeneralAction::Connect)) {
-                BROOKESIA_LOGE("Failed to handle connectable AP found");
-                return false;
-            }
-        } else {
-            BROOKESIA_LOGD("No history connectable AP found, skip auto reconnect");
-        }
     }
 
     return true;
@@ -1435,6 +1466,23 @@ void Hal::stop_connect_task()
     }
 
     wifi_started_connect_task_ = 0;
+}
+
+void Hal::stop_auto_reconnect_task()
+{
+    BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+
+    if (wifi_auto_reconnect_task_ == 0) {
+        BROOKESIA_LOGD("No auto reconnect task, skip");
+        return;
+    }
+
+    auto task_scheduler = get_task_scheduler();
+    if (task_scheduler) {
+        task_scheduler->cancel(wifi_auto_reconnect_task_);
+    }
+
+    wifi_auto_reconnect_task_ = 0;
 }
 
 } // namespace esp_brookesia::service::wifi
