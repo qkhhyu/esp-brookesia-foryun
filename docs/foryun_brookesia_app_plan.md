@@ -27,13 +27,51 @@
 
 开发者接手时先记录 `git rev-parse --short HEAD`，从该提交创建独立分支。工作区若已有不属于本任务的修改，不得清理或覆盖，应先报告。
 
+### Windows（本机，自 2026-06-26 起迁移）
+
+下方各命令块和证据日志里的 `/home/zyu/...`、`/dev/ttyACM0`、`/tmp/...` 是原 Linux 机的路径，保留为历史记录不动。从 Linux 机迁移到 Windows 后，按以下对应路径在本机执行，二者并列、按当前所在机器选用：
+
+- 仓库：`E:\source\ESP32\demo\esp-brookesia`
+- ESP-IDF：`D:\Espressif\frameworks\esp-idf-v5.5.1`（v5.5.1，与 Linux 机"IDF 5.5"基线一致）；IDF 工具链根 `D:\Espressif`（`IDF_TOOLS_PATH=D:\Espressif`）。
+- 环境激活：推荐用桌面/开始菜单的 **"ESP-IDF 5.5 PowerShell"** 快捷方式打开终端（已自动激活，等价于 Linux 的 `source export.sh`）。手动激活用 `& 'D:\Espressif\Initialize-Idf.ps1' -IdfId 'esp-idf-f27b302856cbf3a7065694c7cc7f9de5'`（**不要**直接 `. D:\Espressif\frameworks\esp-idf-v5.5.1\export.ps1`：本机只有 Python 3.11 的 venv `idf5.5_py3.11_env`，裸 `export.ps1` 会去找不存在的 `idf5.5_py3.10_env` 并报 `Python virtual environment ... not found`）。`idf.py` 不在系统 PATH，必须在激活后的终端里执行。
+- 串口：`COM18`；每次烧录前在"设备管理器→端口(COM 和 LPT)"重新确认，板子重新插拔或换 USB 口后 COM 号可能变化。
+- 构建目录：从 chatbot 目录看是 `..\..\5.5\build_esp32s3_foryun_chatbot`（即 `examples\5.5\build_...`），首次构建时自动新建。
+- 构建：首次需让 `idf_component_manager` 生成 `dependencies.lock`——本机 `idf_component_manager`（2.2.2 与 2.4.0）在本仓库多 manifest 本地 override 下 fresh-solve 会分别报 `Already defined root local requirement`、`MissingKconfigError`；用 `.codex_tmp\idf_component_manager_sitecustomize` 补丁 bootstrap 一次生成 lock 后，后续 `idf.py build` 即跳过 solver、不再需要补丁（详见下文"P1 Windows 接手复审"与"执行者继续项·执行结果"）。编译并行度受内存约束：本机约 10GB 空闲，**默认 `-j16` 会 `cc1plus out of memory`，建议 `ninja -j6` 或更低**。
+- 证据日志：Windows 侧统一放 `D:\Espressif\foryun_logs\`。本文档下方各节里的 `/tmp/foryun_*.log` 是 Linux 机上的历史捕获路径，保留不动；需要 Windows 副本时，从旧机拷贝到该目录，或在 Windows 重跑后覆盖同名文件。
+
+#### 当前 Windows 本机编译命令
+
+打开 **ESP-IDF 5.5 PowerShell** 快捷方式后执行；若用普通 PowerShell，先执行第一行手动激活。不要直接调用 `export.ps1`。
+
+```powershell
+& 'D:\Espressif\Initialize-Idf.ps1' -IdfId 'esp-idf-f27b302856cbf3a7065694c7cc7f9de5'
+cd E:\source\ESP32\demo\esp-brookesia\examples\agent\chatbot
+$env:PYTHONUTF8='1'
+idf.py gen-bmgr-config -b foryun_smartring_plus_1_85
+```
+
+当前本机的 `idf_component_manager` 在 Windows 下会被本仓库的多处本地 `override_path` 触发两个兼容问题：同一组件不同相对路径被当成不同 local source，以及可选依赖里缺失 Kconfig 符号被当成 fatal。审核者已用临时 `sitecustomize.py` 验证能绕过并进入 Ninja 编译；该补丁仅供本机验证，不得提交。
+
+继续编译用：
+
+```powershell
+$env:PYTHONPATH='E:\source\ESP32\demo\esp-brookesia\.codex_tmp\idf_component_manager_sitecustomize'
+$env:BROOKESIA_SDKCONFIG_PATH='E:\source\ESP32\demo\esp-brookesia\examples\agent\chatbot\sdkconfig'
+$env:GIT_CONFIG_COUNT='1'
+$env:GIT_CONFIG_KEY_0='safe.directory'
+$env:GIT_CONFIG_VALUE_0='D:/Espressif/frameworks/esp-idf-v5.5.1'
+idf.py -B ..\..\5.5\build_esp32s3_foryun_chatbot_patched build
+```
+
+当前状态：Windows 完整构建、烧录、启动冒烟和 30 分钟稳态已完成，详见下方“执行者继续项·执行结果”和“P1 Windows 继续复审”。上面的带 `PYTHONPATH` 命令仅用于 fresh-solve/bootstrap；已有 `dependencies.lock` 的本机后续构建可不带补丁直接 `idf.py build`，但并行度仍建议 ≤ `-j6`。
+
 ## 阶段状态
 
 | 阶段 | 状态 | 当前结论 |
 | --- | --- | --- |
 | 硬件 bring-up | 已完成 | 板级代码基线为 `f5fc6a6`，详见 bring-up 文档 |
 | P0 正式应用基线 | 已完成 | 基线提交 `2b17084`，见本文“P0 最终审核结论” |
-| P1 联网与对话 | 进行中 | 文本和语音回复已闭环；内存、回声和打断仍待验证 |
+| P1 联网与对话 | 复审通过，待基线提交 | Windows 构建/烧录/启动主链路/30 分钟稳态已复核；断网恢复沿用已审核证据；提交前需切 P1 分支并排除生成物 |
 | P2 圆屏 UI | 未开始 | 必须先获得 P1 稳定主链路 |
 | P3 产品行为 | 未开始 | 产品决策待确认 |
 | P4 发布准备 | 未开始 | 是否支持 OTA 待确认 |
@@ -245,6 +283,14 @@ idf.py gen-bmgr-config -b foryun_smartring_plus_1_85
 idf.py -B ../../5.5/build_esp32s3_foryun_chatbot reconfigure build
 ```
 
+Windows（本机）等价命令（在 "ESP-IDF 5.5 PowerShell" 终端中执行）：
+
+```powershell
+cd E:\source\ESP32\demo\esp-brookesia\examples\agent\chatbot
+idf.py gen-bmgr-config -b foryun_smartring_plus_1_85
+idf.py -B ..\..\5.5\build_esp32s3_foryun_chatbot reconfigure build
+```
+
 `gen-bmgr-config` 应识别 9 个 peripherals / 6 个 devices，并生成 ESP32-S3 board defaults。若项目曾生成过其他板型配置，先删除当前项目中的 `components/gen_bmgr_codes` 和 `sdkconfig` 后重新生成；不要删除仓库中受版本控制的源文件。
 
 构建完成后必须记录：固件大小、最小 app 分区剩余空间、warning 列表，以及 model、anim_icon、littlefs_data 是否进入 flash 参数。不能用“命令返回 0”代替这些检查。
@@ -263,6 +309,13 @@ python .gitlab/tools/build_apps.py examples/agent/chatbot -t esp32s3 \
 ```bash
 idf.py -B ../../5.5/build_esp32s3_foryun_chatbot -p /dev/ttyACM0 flash
 idf.py -B ../../5.5/build_esp32s3_foryun_chatbot -p /dev/ttyACM0 monitor
+```
+
+Windows（本机）等价命令：
+
+```powershell
+idf.py -B ..\..\5.5\build_esp32s3_foryun_chatbot -p COM18 flash
+idf.py -B ..\..\5.5\build_esp32s3_foryun_chatbot -p COM18 monitor
 ```
 
 monitor 用 `Ctrl+]` 正常退出并释放串口。设备可能在 hard reset 后短暂掉电或串口消失，此时手动重新上电并再次确认设备节点，不要先判断为代码崩溃。
@@ -664,7 +717,7 @@ t=571217+ E Failed to get info, retry in 15000ms (×4+)     ← 又开始轮询,
 | 候选 | 改动 | 效果 | 风险/边界 |
 | --- | --- | --- | --- |
 | A(必要) | softap.cpp:312 `true`→`false` | 修根因 1,恢复 auto-connect 意图 | 纯 typo 修复,近零风险;单独不够(黑名单仍挡) |
-| B(必要) | hal.cpp:1111/1120/1127 意外断开不拉黑 | 修根因 2,让单 AP 可重连 | 改通用 service 影响所有板;用 `connect_retries_max=3` 作停止条件,真 AP 故障重试 3 次后停,无死循环 |
+| B(必要) | hal.cpp:1111/1120/1127 意外断开不拉黑 | 修根因 2,让单 AP 可重连 | 改通用 service 影响所有板;用 `connect_retries_max=3` 作停止条件,真 AP 故障重试 3 次后停,无死循环 ⚠️(此"3 次后停"描述不准确,实际为持续周期性重试,见下方 2026-06-26 更正) |
 | C(可选) | chatbot app 启动周期扫描(或拉长到 30-60s) | 修根因 4,纵深防御 | app-local 低摩擦;但周期扫描对电池设备(foryun 戒指形态)有功耗,需硬件验证 |
 
 开发者建议 **A+B**(都必要且充分),C 留作实测不足时再评估。修复属通用 service 组件 `brookesia_service_wifi`,**超 foryun P1 板级边界,需审核者确认:本项目内改 vs 上报框架层**。
@@ -702,6 +755,20 @@ t=571217+ E Failed to get info, retry in 15000ms (×4+)     ← 又开始轮询,
 2. 路由器/热点断电或关闭 WiFi,观察设备进入 Disconnected/Ready,无崩溃、无音频占用异常。
 3. 恢复路由器/热点后,串口应出现 WiFi 层延迟触发 Connect,并最终 Connected;不应只靠 Agent 层 15s 轮询"碰运气"恢复。
 4. 建议至少覆盖两轮断开/恢复,并保留串口日志供最终提交前复审。
+
+### P1 WiFi 重连停止条件更正(2026-06-26,开发者,对应 Windows 接手复审第 3 项)
+
+上一节"修复设计"候选 B 的风险/边界栏曾写"用 `connect_retries_max=3` 作停止条件,真 AP 故障重试 3 次后停,无死循环"。经代码核对(`hal.cpp` 的 `increase_connect_retries` / `process_general_event_unexpected_disconnected`)与 Codex 2026-06-26 Windows 接手复审第 3 项确认,**该描述与实际实现不符**,此处更正。
+
+**实际实现行为**:
+
+- 每个 `Connect` 动作内:`do_connect` 1 次 + 最多 `CONNECT_RETRIES_MAX`(=3)次重试(`increase_connect_retries()` 在计数 1/2/3 时返回 true 并立即再 `do_connect`;第 4 次 `>max` → `reset_connect_retries()` 归零、返回 false)。
+- 达到上限后触发 `Disconnected` 事件 → `process_general_event_unexpected_disconnected()` 安排延迟 `BROOKESIA_SERVICE_WIFI_HAL_AUTO_CONNECT_DELAY_MS`(=2000ms)后再次 `Connect`。
+- 计数器每轮归零 → **长期 AP 不可用时持续周期性重试**(约每 2 秒一波、每波最多 3 次重试),**不是"重试 3 次后停"**。上一节"断网时设备稳态表现"中的"无死循环"指断开检测/Agent 停止处理本身不崩溃死循环,与这里的重连节奏是两回事。
+
+**产品决策(2026-06-26,产品确认者)**:foryun 是电池供电的戒指形态,长期断网时"每 ~2 秒一波持续重试"有功耗与日志刷屏影响。产品确认者定:**P1 接受当前持续周期性重连行为**(满足"断网后自动恢复"验收),**指数退避 / 全局停止上限等优化记入 P3**(设备行为与功耗策略阶段)统一处理,P1 不为此再改通用 `brookesia_service_wifi`。
+
+**待补证据(doc-accept 路径)**:需一次长期断网(拔路由器 ≥10 分钟)实测,记录期间设备功耗、日志量、Agent/WiFi 状态机刷新、WiFi+PSRAM 内存稳定性,证明持续重试不导致崩溃、内存泄漏或异常发热。该测试依赖烧录后的实机,归入复审第 1 项(证据日志)一并完成。
 
 ### P1 回声/打断能力验收(2026-06-21,开发者)
 
@@ -769,6 +836,122 @@ t=571217+ E Failed to get info, retry in 15000ms (×4+)     ← 又开始轮询,
 - 非 mmap 模式会复制完整资产，mmap 模式返回 flash 映射地址；修复点与故障原因一致。
 - foryun 构建、烧录和实物动画验证成立；mmap 后 PSRAM free 约 1.4MB、largest block 约 1.376MB，32 轮对话中未见动画分配失败、崩溃或持续下降。
 - `main.cpp` 的临时 profiler 自动日志已还原，未发现生成物进入候选修改。
+
+### P1 Windows 接手复审(2026-06-26,Codex)
+
+审核结论：**修改后复审**。本轮不建 P1 基线提交。
+
+必须修改/补齐：
+
+1. **证据日志未到本机**：按本文 Windows 迁移约定，P1 证据应放在 `D:\Espressif\foryun_logs\`。本轮审核检查该目录时，`foryun_p1_30min_final.log`、`foryun_p1_reconnect_test.log`、`foryun_wifi_reconnect_diagnosis.md`、`foryun_p1_mem.log`、`foryun_p1_20rounds.log`、`foryun_p1_interrupt.log` 均不存在。开发者需从旧 Linux 机拷贝到 Windows，或在 Windows 重跑并提交同等证据；审核者复核前不能仅凭文档摘要判定实物验收通过。
+2. **独立完整构建仍未形成最终产物**：审核者在 Windows 本机复验，`idf.py gen-bmgr-config -b foryun_smartring_plus_1_85` 已通过，确认 board-manager 识别 9 个 peripherals / 6 个 devices，且 `CONFIG_EXAMPLE_EMOTE_ASSETS_ENABLE_MMAP=y` 已进入生成后的 `sdkconfig`。直接构建时，Windows 下的 `idf_component_manager` 先后暴露两个兼容问题：`LocalSource.hash_key` 用未规范化的 raw `override_path`，导致同一组件被不同相对路径引用时报 `ValueError: Already defined root local requirement ... espressif/brookesia_service_audio`；绕过后，可选依赖判断又把缺失 Kconfig 符号当 fatal，先后报 `AUDIO_PROCESSOR_IMPL_GMF`、`ESP_BOARD_DEV_BUTTON_SUPPORT`。审核者用临时 `PYTHONPATH=.codex_tmp\idf_component_manager_sitecustomize` 补丁验证后，CMake 已完成 `Configuring done` / `Generating done`，生成 `build.ninja`、`compile_commands.json`、`anim_icon.bin`、`littlefs_data.bin`，Ninja 已开始编译；但本轮命令被中断，尚未生成 `example_agent_chatbot.bin` / `.elf`，因此仍不能按“完整构建通过”计。
+3. **WiFi 重连停止条件与文档不一致**：`process_general_event_unexpected_disconnected()` 会安排延迟重连；若 AP 长期不可用，`Connect` 内部达到 `CONNECT_RETRIES_MAX` 后触发 `Disconnected`，该事件仍会被按 unexpected 处理并安排下一轮延迟重连。因此当前行为不是文档中写的“用 `connect_retries_max=3` 作停止条件，真 AP 故障重试 3 次后停”，而是“每轮最多 3 次，随后继续周期性重试”。开发者需二选一：要么加全局上限/退避/停止条件，要么把文档改成接受持续周期性重试，并补长期断网期间功耗、日志量、状态和内存稳定证据。
+4. **分支名仍为 P0**：当前分支仍是 `feat/foryun-chatbot-p0`。最终 P1 基线提交前需按阶段规则切到 P1 分支，并继续保持“开发者不提交，审核者通过后提交”。
+
+本轮已审核通过部分：
+
+- mmap 改动边界合理：`Kconfig.projbuild` 默认 `n`，仅 foryun board defaults 开启；`display.cpp` 使用 `#if defined(CONFIG_EXAMPLE_EMOTE_ASSETS_ENABLE_MMAP)`，避免非 foryun 默认 `n` 构建出现宏未定义。
+- SoftAP 配网结束时 `set_disable_auto_connect(false)` 修复方向正确，符合注释“Restore auto connect”，能解除此前配网后 auto-connect 进程生命周期内永久禁用的问题。
+- WiFi 自动重连修复方向符合 P1 产品验收目标；但由于证据日志未到本机、完整构建未通过、停止条件描述不准确，本轮不能升级为“通过”。
+
+执行者继续项：
+
+1. **继续 Windows 构建验证**：不要提交 `.codex_tmp/`、`managed_components/`、`components/gen_bmgr_codes/`、`sdkconfig`、`dependencies.lock` 或 `examples/5.5/`。若沿用审核者临时验证路径，在 ESP-IDF 5.5 PowerShell 中执行：
+
+```powershell
+cd E:\source\ESP32\demo\esp-brookesia\examples\agent\chatbot
+$env:PYTHONUTF8='1'
+$env:PYTHONPATH='E:\source\ESP32\demo\esp-brookesia\.codex_tmp\idf_component_manager_sitecustomize'
+$env:BROOKESIA_SDKCONFIG_PATH='E:\source\ESP32\demo\esp-brookesia\examples\agent\chatbot\sdkconfig'
+$env:GIT_CONFIG_COUNT='1'
+$env:GIT_CONFIG_KEY_0='safe.directory'
+$env:GIT_CONFIG_VALUE_0='D:/Espressif/frameworks/esp-idf-v5.5.1'
+idf.py -B ..\..\5.5\build_esp32s3_foryun_chatbot_patched build
+```
+
+2. **判定标准**：若生成 `example_agent_chatbot.bin` / `.elf`，记录固件大小、app 分区剩余、warning 列表，以及 `model`、`anim_icon`、`littlefs_data` 是否进入 flash 参数；再由审核者决定该 Windows 临时补丁是否只作为本机工具链 workaround，还是需要改为正式可复现方案。若仍失败，优先贴最后一个 C/C++ 编译或链接错误，不再把 component-manager 的前两个兼容问题当作 P1 代码失败。
+3. **长期方案**：优先评估升级/修正 Windows `idf_component_manager`，或在执行环境中使用 Linux 完成最终 CI 等价构建。临时 `sitecustomize.py` 只用于验证，不得进入 P1 基线提交。
+
+### 执行者继续项·执行结果(2026-06-26,开发者)
+
+按上一节"执行者继续项"实施,Windows 完整构建已通过。
+
+**构建路径(实际执行)**:
+
+1. 先用审核者临时补丁跑通 configure(`$env:PYTHONPATH=...\.codex_tmp\idf_component_manager_sitecustomize` + `idf.py -B ..\..\5.5\build_esp32s3_foryun_chatbot_patched build`),CMake 完成 `Configuring done`/`Generating done`,成功 solve 并写出 `dependencies.lock`。
+2. 编译阶段默认并行度(`-j16`=CPU 核数)触发 `cc1plus.exe: out of memory`(连 `service_nvs.cpp` 这种小文件都分配 2MB 失败 → 系统内存耗尽,非单进程 32-bit 上限)。本机 23.4GB 总内存、约 10GB 空闲,RAM 是瓶颈不是 CPU。改用 `ninja -j6`(峰值约 9GB < 10GB 空闲)续编完成。
+3. **关键:补丁只是一次性 bootstrap**。成功 solve 生成的 `dependencies.lock` 让后续 `idf.py build` **不带补丁**即跳过 VersionSolver(不报 `Already defined root local requirement`、不报 `MissingKconfigError`),直接 `Project build complete`。已实测验证(本节下方"lock 复核")。所以 `sitecustomize.py` 仅供首次 bootstrap,不进入基线;后续 Windows 构建只需 `idf.py build`(配合 ≤ `-j6` 并行度)。
+
+**产物与判定标准对照**:
+
+| 项 | 结果 |
+| --- | --- |
+| `example_agent_chatbot.bin` / `.elf` | 已生成 |
+| 固件大小 | `0x5ab6e0`(5,945,056 字节,约 5.67MB);与 Codex 2026-06-25 WiFi 修复版 `0x5ab600` 基本一致(差 224 字节,Windows xtensa-esp-elf-gcc 14.2.0 与 Linux GCC 的合理差异) |
+| app 分区剩余 | `0x154920`(19%),factory 分区 `0x700000` |
+| bootloader | `0x5740`,32% 剩余 |
+| flash 参数 | bootloader@0x0、partition@0x8000、`srmodels(model)`@0x10000、app@0xb0000、`littlefs_data`@0x82d000、`anim_icon`@0x8aa000;`model`/`anim_icon`/`littlefs_data` 均进入 flash 参数 ✅;`--flash_mode dio --flash_size 16MB --flash_freq 80m` |
+| 地址布局 | 与 Linux/CI 构建一一对应 |
+| 新 warning | 本轮无新增;预存 warning 仍为 `EXAMPLE_EXPRESSIONS_ENABLE_EMOTE` unknown Kconfig 与 managed component `overlay_dst_cache_pixel_bytes` 未使用两类(与本板适配无关) |
+
+**lock 复核(不带补丁的 `idf.py build`)**:在已生成 `dependencies.lock` 的状态下,直接 `idf.py -B ..\..\5.5\build_esp32s3_foryun_chatbot_patched build`(无 `PYTHONPATH` 补丁、idf-component-manager 仍为 2.2.2)→ `ninja: no work to do` + `Project build complete`,**未触发任何 component-manager 错误**,印证 lock 让 `is_solve_required()` 返回 false、整体跳过 VersionSolver。
+
+**留待审核者定(对应"判定标准"末句 + "长期方案")**:
+
+- Windows 临时补丁定位为**本机一次性 bootstrap**(生成 lock),不进基线。后续可复现方案 = 各环境持有各自的 `dependencies.lock`(gitignored、不入库;Linux/CI 用各自 lock)。无需"升级 idf_component_manager"——多路核实(独立工作流 + 审核者)确认无任何版本能 fresh-solve 此 manifest 结构,lock 是唯一干净绕法;也无需强制 Linux。
+- `cc1plus` OOM 是本机内存约束(10GB 空闲 vs 默认 `-j16`),非代码问题;文档建议 Windows 构建并行度 ≤ `-j6`。
+
+**未提交(按上一节第 1 项)**:`.codex_tmp/`、`examples/agent/chatbot/build_locktest/`、`managed_components/`、`components/gen_bmgr_codes/`、`sdkconfig`、`dependencies.lock`、`examples/5.5/build_*` 均为生成物,未入库。
+
+剩余 P1 复审项:第 1 项已部分完成(启动冒烟 + 30 分钟稳态已在 Windows 重测,见下节;仅断网恢复实机验收因本机路由器不可控待解)、第 3 项(WiFi 文档纠错已落实)、第 4 项(分支改名 P1,提交前)。
+
+### P1 Windows 实机重测(2026-06-26,开发者,对应复审第 1 项)
+
+Windows 版固件(`0x5ab6e0`,含 WiFi 修复 + mmap,功能与 Linux 版等价)烧录到 foryun 板(COM18,USB-Serial/JTAG)后重测。证据存 `D:\Espressif\foryun_logs\`。
+
+**烧录**:esptool 经 COM18 写入 bootloader@0x0、app@0xb0000(5,945,056 字节)、partition@0x8000、srmodels@0x10000、littlefs_data@0x82d000、anim_icon@0x8aa000,全部 hash 校验通过,hard reset 后启动。
+
+**启动冒烟(`foryun_p1_windows_boot_smoke.log`,495 行)**:干净启动——Loaded app@0xb0000 → 8MB PSRAM test OK → 8 个能力接口全注册(Display/Touch/LedcBacklight/Audio Record+Play/Battery/Storage/BoardInfo)→ LittleFS + SD `/sdcard` 挂载 → LVGL → Emote → WiFi 自动连接 `igloohome_2.4G`(板子 NVS 存网,拿 IP 192.168.1.159)→ XiaoZhi 激活成功 + agent connected + audio channel opened → 现场完成一轮对话。**0 崩溃/0 panic/0 reboot**;日志仍有已知非 P1 阻塞项:`adc_battery_charge` 外设缺失(本文 P0 已记录为本板无充电状态硬件/P3 carryover)、Opus 解码器扩缓冲 warning、一次 `ESP_XIAOZHI_MCP: Failed to process MCP message: ESP_OK` warning。WiFi SSID 与本文历史记录的 `zyu2.4` 不同,是因板子 NVS 存的是 `igloohome_2.4G`,不影响验收。
+
+**30 分钟稳态(`foryun_p1_windows_30min.log`,39385 行)**:临时开 `start_thread_profiler(true)`/`start_memory_profiler(true)`(验收后已还原 `false`),联网稳态被动监听 31 分(1860s)。
+
+| 指标 | 结果 | 要求 |
+| --- | --- | --- |
+| 监控时长 | 31 分(1860s) | ≥ 30 分钟 ✅ |
+| 内存快照数 | 369(每 ~5s) | — |
+| External PSRAM free | **1405–1442 KB 稳态**(min 1405.6,max ~1442,369 快照) | 不持续下降 ✅ |
+| External largest block | 1376–1408 KB(>> 最大动画资产 211KB) | 余量充足 ✅ |
+| Internal SRAM free | ~74 KB 稳态 | 不持续下降 ✅ |
+| 阈值告警(泄漏) | **0 次** | 无泄漏 ✅ |
+| 崩溃/panic/reboot | **0 次**(仅开机 1 次 rst) | 无崩溃 ✅ |
+| WiFi 断连 | **0 次**(全程连 `igloohome_2.4G`;日志中 1 处 `disconnected when connecting` 是首次连接的正常重试事件,非稳态断连) | 联网稳定 ✅ |
+| 线程栈 | 31 分钟无栈溢出 | 无溢出 ✅ |
+
+External PSRAM free 稳态 1405–1442 KB 与本文 mmap 验收节(1412–1445 KB)一致,30 分钟无累积泄漏、0 告警、0 崩溃。
+
+> 注:本文上方"P1 30 分钟稳态内存(2026-06-26)"小节记的 external free "恒定 2487 KB",与 mmap 验收节(1412–1445 KB)及本次 Windows 重测(1405–1442 KB)均不一致;2487 实为 External (PSRAM) 的 **Total** 列(Total 2487 / Free ~1441 / Largest ~1408)。实际 free 约 1441 KB,以 mmap 验收节与本次重测数据为准。
+
+**结论**:Windows 编出的固件在 foryun 板上启动主链路 + 30 分钟稳态均达标,内存/崩溃/联网指标与 Linux 版证据等价。`main.cpp` 的临时 profiler 已还原 `false`。剩余:断网恢复实机验收(本机 `igloohome_2.4G` 路由器暂不可控,需换可控热点重新配网或暂缓)、分支改名(提交前)。
+
+### P1 Windows 继续复审(2026-06-26,Codex)
+
+审核结论：**通过**。P1 代码、构建和阶段证据满足放行条件；基线提交前只剩分支名与生成物排除两项流程收尾。
+
+已独立复核通过：
+
+1. **Windows 完整构建成立**：`examples\5.5\build_esp32s3_foryun_chatbot_patched` 下已生成 `example_agent_chatbot.bin`(5,945,056 字节)和 `.elf`；`flash_args` 确认 bootloader@0x0、partition@0x8000、model/srmodels@0x10000、app@0xb0000、littlefs@0x82d000、anim_icon@0x8aa000，且 `--flash_mode dio --flash_freq 80m --flash_size 16MB`。构建日志记录 `Project build complete`，固件大小 `0x5ab6e0`，app 分区剩余 `0x154920`(19%)。
+2. **Windows 烧录与启动冒烟成立**：`D:\Espressif\foryun_logs\foryun_p1_windows_boot_smoke.log` 中确认 app 从 0xb0000 加载、8MB PSRAM 通过、LittleFS/SD 挂载、WiFi 连接 `igloohome_2.4G` 并拿到 `192.168.1.159`、XiaoZhi 激活/连接/audio channel opened，随后有用户文本与 agent 回复；全程未见 crash/panic/reboot。
+3. **30 分钟稳态成立**：`foryun_p1_windows_30min.log` 统计到 369 个 `Memory Profiler Snapshot`，尾部时间约 1860s；仅开机 1 次 `rst:`，0 次 panic/Guru/abort，0 次稳态 WiFi disconnect。External PSRAM free 与 mmap 验收节一致，未见持续下降。
+4. **WiFi 停止条件文档更正已落实**：当前文档已把"3 次后停"更正为"每轮最多 3 次、长期 AP 不可用时周期性重试"，并记录产品确认 P1 接受、退避/上限进 P3。该表述与代码路径一致。
+5. **断网恢复不再作为本机重跑阻塞项**：2026-06-26 用户确认“断网恢复昨晚已经审核过，先跳过”。因此本轮 Windows 日志不重复要求路由器断开/恢复；P1 断网恢复结论沿用此前已审核的恢复证据与 2026-06-25 WiFi 修复记录。
+
+提交前收尾/非阻塞记录：
+
+1. **启动冒烟 warning/error 需按事实保留**：日志中的 `adc_battery_charge` E 级日志、Opus 扩缓冲 warning、MCP warning 不阻塞当前 P1 主链路，但不能写成"唯一 warning 为 Opus"或"日志完全干净"。其中 `adc_battery_charge` 应继续关联到 P0 carryover/P3 充电状态工具，不作为 P1 新缺陷。
+2. **生成物不得进入基线**：当前工作区仍有未跟踪 `.codex_tmp/` 与 `examples/agent/chatbot/build_locktest/`，以及多项 ignored build/cache 产物。P1 通过建基线前需清理或明确排除，尤其 `.codex_tmp` 的 `sitecustomize.py` 只能作为本机 bootstrap 工具，不能提交。
+3. **分支仍需改为 P1**：当前仍在 `feat/foryun-chatbot-p0`。最终通过前需切到 P1 分支，保持"开发者不提交，Codex 通过后建基线提交"。
+
+判定：Windows 构建、烧录、启动主链路、30 分钟稳态已经补齐并通过复核；断网恢复沿用已审核证据；**P1 阶段通过**。下一步由 Codex 在 P1 分支上建立基线提交，生成物不纳入提交。
 
 ## 协作与审核流程
 
